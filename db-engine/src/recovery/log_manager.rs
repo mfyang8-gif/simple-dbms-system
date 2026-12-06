@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
 use super::log_record::{
-    crc32, LogRecord, CRC_FIELD_OFFSET, CRC_SIZE, FRAME_HEADER_SIZE, LSN_FIELD_OFFSET, LEN_PREFIX_SIZE,
+    crc32, LogRecord, CRC_FIELD_OFFSET, CRC_SIZE, FRAME_HEADER_SIZE, LEN_PREFIX_SIZE, LSN_FIELD_OFFSET,
 };
 use super::lsn::{Lsn, INVALID_LSN};
 use crate::config::LOG_FILE;
@@ -74,6 +74,7 @@ impl LogManager {
     fn scan_and_repair(file: &mut File) -> std::io::Result<Lsn> {
         file.seek(SeekFrom::Start(0))?;
         let mut offset: Lsn = 0;
+        let file_len = file.metadata()?.len();
 
         loop {
             // 帧头：[u32 body_len][u32 crc32]
@@ -86,6 +87,13 @@ impl LogManager {
             let body_len = u32::from_le_bytes(head[0..LEN_PREFIX_SIZE].try_into().unwrap()) as usize;
             let stored_crc =
                 u32::from_le_bytes(head[LEN_PREFIX_SIZE..FRAME_HEADER_SIZE].try_into().unwrap());
+
+            // 分帧前置检查：帧头声明的 body_len 必须落在文件剩余字节之内。
+            // 帧头可能被损坏（撕裂写、位翻转），若直接按 body_len 分配，
+            // 一个被翻成大数的长度会触发巨额内存申请，且 read_exact 注定 EOF。
+            if body_len as u64 > file_len.saturating_sub(offset + FRAME_HEADER_SIZE as Lsn) {
+                break;
+            }
 
             let mut body = vec![0u8; body_len];
             match file.read_exact(&mut body) {
@@ -107,7 +115,6 @@ impl LogManager {
         }
 
         // 若文件实际长度 > 有效记录总长，尾部有撕裂/损坏字节，截断之
-        let file_len = file.metadata()?.len();
         if offset < file_len {
             file.set_len(offset)?;
         }
@@ -187,6 +194,8 @@ impl LogManager {
     pub fn read_all(path: &str) -> std::io::Result<Vec<(Lsn, LogRecord)>> {
         let mut file = OpenOptions::new().read(true).open(path)?;
         file.seek(SeekFrom::Start(0))?;
+        let file_len = file.metadata()?.len();
+        let mut offset: u64 = 0;
 
         let mut out = Vec::new();
         loop {
@@ -199,6 +208,11 @@ impl LogManager {
             let body_len = u32::from_le_bytes(head[0..LEN_PREFIX_SIZE].try_into().unwrap()) as usize;
             let stored_crc =
                 u32::from_le_bytes(head[LEN_PREFIX_SIZE..FRAME_HEADER_SIZE].try_into().unwrap());
+
+            // 同 scan_and_repair：先确认 body 真的在文件里，再分配
+            if body_len as u64 > file_len.saturating_sub(offset + FRAME_HEADER_SIZE as u64) {
+                break;
+            }
 
             let mut body = vec![0u8; body_len];
             match file.read_exact(&mut body) {
@@ -213,6 +227,7 @@ impl LogManager {
 
             let (record, lsn) = LogRecord::deserialize_body(&body)?;
             out.push((lsn, record));
+            offset += FRAME_HEADER_SIZE as u64 + body_len as u64;
         }
         Ok(out)
     }
@@ -349,6 +364,28 @@ mod tests {
         let records = LogManager::read_all(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].1, LogRecord::Begin { txn_id: 1 });
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 帧头声明的 body_len 远超文件实际剩余字节时，应在分配 body 之前就判为损坏，
+    /// 而不是按伪造长度申请巨额内存。
+    #[test]
+    fn test_scan_rejects_body_len_larger_than_remaining() {
+        let path = temp_log("test_huge_body_len.log");
+        // 只写一帧的帧头，body_len = 0xFFFF_FFF0（约 4GB），body 一个字节都没有
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &frame).unwrap();
+
+        let lm = LogManager::from_path(&path).unwrap();
+        assert_eq!(lm.curr_lsn(), 0, "损坏帧不应贡献任何 LSN");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            0,
+            "损坏尾应被截断到最后一个有效边界"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
