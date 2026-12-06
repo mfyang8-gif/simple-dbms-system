@@ -18,7 +18,7 @@ pub struct FreePageManager {
     bitmap: Vec<u8>,
     /// 最大管理的页数
     max_pages: u32,
-    /// 位图在文件中的起始偏移量（位于 Page 0 内 FileHeader 之后）
+    /// 位图在文件中的起始偏移量（当前配置为 PAGE_SIZE，即位图独占第 1 页，与页边界对齐）
     bitmap_offset: u64,
     
     
@@ -54,10 +54,12 @@ impl FreePageManager {
 
         while offset_in_bitmap < bitmap_size {
             let remaining = bitmap_size - offset_in_bitmap;
-            let read_len = remaining.min(PAGE_SIZE);
-
             let page_id = (offset_in_file / PAGE_SIZE as u64) as u32;
             let page_offset = (offset_in_file % PAGE_SIZE as u64) as usize;
+
+            // 本轮最多读到本页末尾：bitmap_offset 非页对齐时，
+            // 按整页算长度会越过页边界，read_data 直接 panic。
+            let read_len = remaining.min(PAGE_SIZE - page_offset);
 
             let page_ref = buffer_pool.fetch_page(page_id)?;
             let page = page_ref.read().unwrap();
@@ -84,10 +86,12 @@ impl FreePageManager {
 
         while offset_in_bitmap < bitmap_size {
             let remaining = bitmap_size - offset_in_bitmap;
-            let write_len = remaining.min(PAGE_SIZE);
 
             let page_id = (offset_in_file / PAGE_SIZE as u64) as u32;
             let page_offset = (offset_in_file % PAGE_SIZE as u64) as usize;
+
+            // 与 load 对称：本轮最多写到本页末尾
+            let write_len = remaining.min(PAGE_SIZE - page_offset);
 
             let page_ref = buffer_pool.fetch_page(page_id)?;
             let mut page = page_ref.write().unwrap();
@@ -140,5 +144,59 @@ impl FreePageManager {
     /// 统计空闲页数
     pub fn count_free_pages(&self) -> u32 {
         (0..self.max_pages).filter(|&i| self.is_free(i)).count() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::log_manager::LogManager;
+    use crate::storage::disk_manager::DiskManager;
+    use std::fs::OpenOptions;
+    use std::sync::Arc;
+
+    fn temp_paths(name: &str) -> (String, String) {
+        let _ = std::fs::create_dir_all("./data");
+        let db = format!("./data/{}.db", name);
+        let log = format!("./data/{}.log", name);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&log);
+        (db, log)
+    }
+
+    fn open_pool(db: &str, log: &str) -> Arc<BufferPool> {
+        let file = OpenOptions::new()
+            .read(true).write(true).create(true).open(db).unwrap();
+        let mut dm = DiskManager::from_file(file);
+        dm.preallocate(4).unwrap();
+        let lm = Arc::new(LogManager::from_path(log).unwrap());
+        Arc::new(BufferPool::new(dm, lm))
+    }
+
+    /// 位图起点非页对齐、且位图跨多页时，load / flush 不得越过页边界。
+    /// 触发条件：bitmap_offset % PAGE_SIZE != 0 且位图长度超过 PAGE_SIZE - page_offset。
+    #[test]
+    fn test_unaligned_bitmap_offset_across_pages() {
+        let (db, log) = temp_paths("test_fpm_unaligned");
+        let bp = open_pool(&db, &log);
+
+        // 起点 100（非页对齐）+ 65536 页位图 = 8192 字节，横跨 3 个物理页
+        let mut fpm = FreePageManager::new(100, 65536);
+        assert_eq!(fpm.bitmap.len(), 8192);
+        for (i, b) in fpm.bitmap.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let expected = fpm.bitmap.clone();
+
+        fpm.flush(&bp).unwrap();
+        bp.flush().unwrap();
+
+        fpm.reset();
+        assert!(fpm.bitmap.iter().all(|&b| b == 0));
+        fpm.load(&bp).unwrap();
+        assert_eq!(fpm.bitmap, expected, "跨页往返后位图内容必须逐字节一致");
+
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&log);
     }
 }
