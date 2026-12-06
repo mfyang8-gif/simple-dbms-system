@@ -1,15 +1,15 @@
 // Phase 4.1: Analysis pass — 从日志构建 TxnTable（赢家/输家 + 每事务 last_lsn）
 
-use std::collections::HashMap;
 use crate::recovery::log_manager::LogManager;
 use crate::recovery::log_record::{LogRecord, TxnId};
 use crate::recovery::lsn::{Lsn, INVALID_LSN};
+use std::collections::HashMap;
 
-use std::sync::Arc;
 use crate::storage::buffer_pool::BufferPool;
 use crate::storage::page::Page;
 use crate::storage::page_header::PageHeader;
 use crate::types::PageId;
+use std::sync::Arc;
 /// 每事务的分析结果：赢家 or 输家 + 它自己的最后一条 LSN
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TxnStats {

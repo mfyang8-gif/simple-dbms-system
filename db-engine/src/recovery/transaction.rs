@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::recovery::log_manager::LogManager;
 use crate::recovery::log_record::{LogRecord, TxnId};
 
-use crate::types::PageId;
 use crate::recovery::lsn::{Lsn, INVALID_LSN};
+use crate::types::PageId;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TxnStatus { Active, Committed, Aborted }
 

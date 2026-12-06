@@ -1,11 +1,11 @@
 // src/sql/parser.rs
 
-use crate::sql::token::Token;
 use crate::sql::ast::*;
+use crate::sql::token::Token;
 
 pub struct Parser {
     tokens: Vec<Token>,
-    pos: usize,
+    pos: usize, // 当前处理的位置
 }
 
 impl Parser {
@@ -59,6 +59,7 @@ impl Parser {
         tok
     }
 
+    /// 检查当前 token 是否与预期一致，一致则吃掉该 token，否则返回错误
     fn expect(&mut self, expected: &Token) -> Result<(), String> {
         if self.peek() == expected {
             self.advance();
@@ -111,7 +112,7 @@ impl Parser {
         }
     }
 
-    // ===== TODO：你来写以下函数 =====
+
     // 先做最简单的版本（不含 WHERE / JOIN / GROUP BY），跑通基本流程
 
     fn parse_select(&mut self) -> Result<Statement, String> {

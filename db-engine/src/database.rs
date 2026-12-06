@@ -12,7 +12,7 @@ use crate::recovery::log_manager::LogManager;
 use crate::recovery::transaction::TransactionManager;
 use crate::storage::buffer_pool::BufferPool;
 use crate::storage::disk_manager::DiskManager;
-use crate::storage::file_header::{FileHeader};
+use crate::storage::file_header::FileHeader;
 use crate::storage::free_page_manager::FreePageManager;
 use crate::table::{Column, Table};
 use std::collections::HashMap;
@@ -58,7 +58,7 @@ impl Database {
 
         if is_new {
             let mut dm = disk_manager;
-            dm.preallocate(RESERVED_PAGES)?;
+            dm.preallocate(RESERVED_PAGES)?; // 先把 P0~P2 三页写出来，否则打开新库时读这几页会越界
             let bp = Arc::new(BufferPool::new(dm, log_manager.clone()));
             Self::init_new(bp, log_manager, db_path, log_path)
         } else {

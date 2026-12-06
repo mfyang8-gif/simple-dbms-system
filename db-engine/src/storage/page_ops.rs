@@ -27,7 +27,7 @@ use crate::recovery::log_record::{LogRecord, TxnId};
 use crate::recovery::lsn::{Lsn, INVALID_LSN};
 use crate::storage::page::Page;
 use crate::storage::page_header::{
-    PageHeader, PAGE_HEADER_SIZE, LOGGED_HEADER_SIZE, SLOT_ENTRY_SIZE, DATA_START,
+    PageHeader, DATA_START, LOGGED_HEADER_SIZE, PAGE_HEADER_SIZE, SLOT_ENTRY_SIZE,
 };
 use crate::types::{PageId, SlotId};
 use std::sync::Arc;
@@ -86,6 +86,7 @@ fn slot_offset_in_page(slot: usize) -> usize {
     PAGE_HEADER_SIZE + slot * SLOT_ENTRY_SIZE
 }
 
+/// 读一个槽的内容（offset, length）
 fn read_slot(page: &Page, slot: usize) -> (u16, u16) {
     let off = slot_offset_in_page(slot);
     let buf = page.read_data(off, SLOT_ENTRY_SIZE);
@@ -93,6 +94,7 @@ fn read_slot(page: &Page, slot: usize) -> (u16, u16) {
     let length = u16::from_le_bytes(buf[2..4].try_into().unwrap());
     (offset, length)
 }
+/// 寻找一个可复用的槽位（offset==0 表示墓碑）
 fn find_reusable_slot(page: &Page, slot_count: usize) -> Option<usize> {
 
     for s in 0..slot_count {
@@ -137,6 +139,7 @@ pub fn insert_record(page: &mut Page, record: &Record, wal: &mut WalContext) -> 
             compact(page, wal);
             header = PageHeader::read_from_page(page);
         }
+        // 空间仍不够则返回 None
         if header.free_space() < needed {
             if wal.last_lsn() != INVALID_LSN {
                 PageHeader::write_page_lsn(page, wal.last_lsn());

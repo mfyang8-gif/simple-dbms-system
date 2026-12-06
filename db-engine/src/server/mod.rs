@@ -3,11 +3,10 @@ use std::io::{self, Write};
 
 use crate::database::DbRegistry;
 use crate::sql::{run_sql, ResultSet, Session};
+use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::io::{BufRead, BufReader};
 use std::thread;
-
 
 
 /// 启动 TCP 服务器（阻塞，永不返回）
