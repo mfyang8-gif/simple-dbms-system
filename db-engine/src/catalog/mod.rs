@@ -503,6 +503,18 @@ impl Catalog {
         Ok(())
     }
 
+    /// 只更新内存中的行数，**不刷盘**。
+    ///
+    /// 为什么单独开一个：`update_table_meta` 末尾会 `flush` 整个 Catalog 页，
+    /// 那是为「开新页」这种低频事件准备的。DML 每插一行都调它等于每行重写一次
+    /// 目录页。这里只标脏，真正的落盘交给 `Database::shutdown` 的 `catalog.flush`。
+    pub fn set_record_count(&mut self, name: &str, record_count: u32) {
+        if let Some(meta) = self.tables.get_mut(name) {
+            meta.record_count = record_count;
+            self.dirty = true;
+        }
+    }
+
     /// 同步表的列定义到 Catalog 并持久化（ALTER 操作后调用）
     pub fn update_columns(&mut self, table_name: &str, columns: &[Column], free_mgr: &mut FreePageManager) -> std::io::Result<()> {
         let meta = self.tables.get_mut(table_name).ok_or_else(|| {
@@ -518,8 +530,8 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::disk_manager::DiskManager;
     use crate::recovery::log_manager::LogManager;
+    use crate::storage::disk_manager::DiskManager;
 
     // 每个测试用自己的文件：测试默认并行跑，共用一个固定文件名时
     // 一个测试的 remove_file 会删掉另一个正在写的文件，报 PermissionDenied

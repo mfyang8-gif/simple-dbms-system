@@ -1,11 +1,11 @@
-use std::sync::Arc;
-use std::collections::HashMap;
-use crate::recovery::transaction::TransactionManager;
+use crate::record::Record;
 use crate::recovery::log_record::TxnId;
 use crate::recovery::lsn::Lsn;
-use std::sync::Mutex;
-use crate::record::Record;
+use crate::recovery::transaction::TransactionManager;
 use crate::row::{Row, RowBuilder, RowCursor};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use crate::storage::buffer_pool::BufferPool;
 use crate::storage::free_page_manager::FreePageManager;
@@ -731,6 +731,7 @@ impl Table {
         Ok(values)
     }
 
+    /// 提交或回滚事务
     fn finish_stmt(txn_mgr: &Arc<Mutex<TransactionManager>>, txn_id: TxnId, lsn: Lsn, auto_commit: bool) {
         let mut tm = txn_mgr.lock().unwrap();
         if auto_commit {
@@ -756,6 +757,10 @@ impl Table {
         let page_ref = self.buffer_pool.fetch_page(last_page)?;
         if let Some(slot) = page_ops::insert_record(&mut page_ref.write().unwrap(), record, &mut wal) {
             self.record_count += 1;
+            // 行数变了就要同步给目录（只改内存，不刷盘）。
+            // 少了这一行，Catalog 里的 record_count 会永远停在 0 —— 它只在
+            // 「当前页满了、开新页」那条分支里被写过一次。
+            catalog.set_record_count(&self.name, self.record_count);
             Self::finish_stmt(txn_mgr, txn_id, wal.last_lsn(), auto_commit);
             return Ok(RowId::new(last_page, slot));
         }
