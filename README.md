@@ -41,8 +41,8 @@ Java 客户端在**同一仓库的 `dev-client` 分支**（worktree 为 `../simp
 | 表数据基本操作 | ✅ | `INSERT` / `SELECT` / `UPDATE` / `DELETE` / `TRUNCATE TABLE` |
 | 单表查询 | ✅ | `WHERE`（比较、`AND`/`OR`/`NOT`、`LIKE`、`IS [NOT] NULL`）、`ORDER BY`、`LIMIT`、`DISTINCT`、聚合（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`）、`GROUP BY`、`HAVING` |
 | 连接查询 | ✅ | 多表内连接，`JOIN ... ON`，递归拼接带 ON 剪枝 |
-| 创建视图并查询 | ✅ | `CREATE VIEW v AS SELECT ...` / `DROP VIEW`；查询时展开为底层 `SELECT` 复用执行器 |
-| 访问控制 | ✅ | `CREATE USER` / `LOGIN` / `GRANT` / `REVOKE` / `DROP USER`，表级 `SELECT`/`INSERT`/`UPDATE`/`DELETE` |
+| 创建视图并查询 | ✅ | `CREATE VIEW v AS SELECT ...` / `DROP VIEW`；查询时展开为底层 `SELECT` 复用执行器；视图可单独授权，不需要基表权限 |
+| 访问控制 | ✅ | `CREATE USER` / `LOGIN` / `GRANT` / `REVOKE` / `DROP USER`，表级与视图级 `SELECT`/`INSERT`/`UPDATE`/`DELETE`；视图只读，仅可授 `SELECT` |
 | SQL 规范性 | ⚠️ 部分 | 无子查询、无 `UNION`、无 `ALTER TABLE ADD/DROP COLUMN`（见第 8 节） |
 
 ### 2.2 可选功能
@@ -97,7 +97,7 @@ Java 客户端在**同一仓库的 `dev-client` 分支**（worktree 为 `../simp
 关键设计取舍：
 
 - **一切经 WAL**：行级删除打标记、插入走事务号，崩溃后按 LSN 重做 / 撤销。`TRUNCATE` 因此实现为逐行 `delete` 而非直接释放页——直接改 `free_mgr` 不参与日志，崩溃后会与 catalog 不一致。
-- **权限在执行前统一校验**：`authorize` 返回（所需权限，触及的表名）二元组，内部表（`__minidb_` 前缀）另有单独拦截；「表不存在」与「无权限」返回同一文案，避免用报错文案探测库结构。
+- **权限在执行前统一校验**：`authorize` 返回（所需权限，触及的表名）二元组，内部表（`__minidb_` 前缀）另有单独拦截；视图展开时把原视图名单独带出，闸门先判视图级授权、未命中再判基表，所以只授视图、不授基表也能查；「表不存在」与「无权限」返回同一文案，避免用报错文案探测库结构。
 - **多库按文件隔离**：`data/<db>.db` + `data/<db>.log`，`DbRegistry` 懒加载与关闭；`DROP DATABASE` 先关句柄，再删 `.log`，最后删 `.db`。
 
 ---
@@ -159,15 +159,20 @@ CREATE VIEW adult AS SELECT * FROM users WHERE age >= 18;
 SELECT * FROM adult;
 DROP VIEW adult;
 
+-- 视图单独授权：只授视图、不给基表，对方看不到 users 全量
+-- （视图只读，授 INSERT/UPDATE/DELETE 会回 only SELECT can be granted）
+GRANT SELECT ON adult TO alice;
+
 -- 元数据
 SHOW TABLES;
 DESCRIBE users;                              -- column/type/nullable/default/primary_key/unique
 
--- 访问控制（表级）
+-- 访问控制（表级 + 视图级）
 CREATE USER alice PASSWORD 'p@ss';
 LOGIN alice PASSWORD 'p@ss';
 GRANT SELECT, INSERT ON users TO alice;
 REVOKE INSERT ON users FROM alice;
+GRANT SELECT ON adult TO alice;
 DROP USER alice;
 
 -- 事务

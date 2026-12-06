@@ -1,13 +1,13 @@
 // src/sql/executor.rs
 
-use crate::sql::ast::*;
 use crate::database::Database;
-use crate::table::{Column, ColumnType, DefaultVal};
-use crate::types::RowId;
 /// 执行结果：SELECT 返回行，其它语句返回受影响行数
 use crate::record::Record;
 use crate::row::Row;
+use crate::sql::ast::*;
 use crate::table::Table;
+use crate::table::{Column, ColumnType, DefaultVal};
+use crate::types::RowId;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 #[derive(Debug)]
@@ -36,6 +36,7 @@ pub struct Session {
     pub pending_drop_db: Option<String>,
 }
 
+/// AST 列定义转 Column
 fn ast_col_to_column(def: ColumnDef) -> Column {
     let base = match def.data_type {
         DataType::Int => Column::int(&def.name),
@@ -147,6 +148,15 @@ fn decode_row(table: &Table, record: &Record) -> Result<Vec<Value>, String> {
     Ok(vals)
 }
 fn execute_create_table(name: String, columns: Vec<ColumnDef>, db: &mut Database) -> Result<ResultSet, String> {
+    // 0. 表名和视图名共用一个命名空间。
+    //    Catalog 只记表，__minidb_views 只记视图，两边互不知情；
+    //    建视图那侧已经查了表名（见 execute_create_view），建表这侧必须对称地查一次，
+    //    否则同名共存会同时产生两个后果：
+    //      ① 名字有歧义：SELECT 走表（expand_views 先查 Catalog）、写走视图（先查视图 → 报 read-only）
+    //      ② 权限串号：grant_key 是 "user|name|priv"，没有类型位，视图授权会直接落到同名表上
+    if load_view(db, &name)?.is_some() {
+        return Err(format!("'{}' is a view, use DROP VIEW", name));
+    }
     // 1. 把每个 ColumnDef 转成 Column
     let real_cols: Vec<Column> = columns.into_iter().map(ast_col_to_column).collect();
     // 2. 调 db.create_table
@@ -458,10 +468,22 @@ fn execute_grant(
 ) -> Result<ResultSet, String> {
     ensure_privs_table(db)?;       // ← 原 ensure_internal_tables(db)
 
-    // ① 表必须真实存在。否则会留下一条「幽灵权限」：
+    // ① 目标必须真实存在：实表，或者视图。否则会留下一条「幽灵权限」：
     //    今天给不存在的 del_log 授权，明年有人建了 del_log，权限突然生效。
     if db.get_table_meta(&table).is_none() {
-        return Err(format!("table '{}' does not exist", table));
+        match load_view(db, &table)? {
+            None => return Err(format!("table '{}' does not exist", table)),
+            // 视图只读：写权限授了也用不上（写操作在展开那一步就拒），不如入口就挡，
+            // 免得以后有人以为"授了 INSERT 就能往视图里写"。
+            Some(_) => {
+                if privs.iter().any(|p| *p != Priv::Select) {
+                    return Err(format!(
+                        "view '{}' is read-only; only SELECT can be granted",
+                        table
+                    ));
+                }
+            }
+        }
     }
 
     // ② 用户必须真实存在。否则就是「给未来的同名用户预埋权限」，
@@ -676,11 +698,13 @@ fn has_priv(db: &Database, user: &str, table: &str, p: Priv) -> Result<bool, Str
 }
 
 /// `db` = 语句要操作的库；`accounts` = 实例级账号库（None 表示就是 db 自己）
+/// `view_target` = 这条语句展开前查的视图名（不是视图就是 None）
 fn authorize(
     stmt: &Statement,
     db: &Database,
     accounts: Option<&Database>,
     session: &Session,
+    view_target: Option<&str>,
 ) -> Result<(), String> {
     // 账号相关的查询统一走这里：有独立系统库就读它，否则读当前库
     let acc: &Database = accounts.unwrap_or(db);
@@ -772,7 +796,16 @@ fn authorize(
         return Ok(());
     }
 
-    // ⑦ 表级 ACL
+    // ⑦ 视图级 ACL：授了视图就不必再授基表。
+    //    语句此时已经展开成基表（touched 里是基表名），视图名只剩参数这一条路能带进来。
+    //    没命中就继续往下走表级判定，所以「授了基表也能查视图」的老写法继续有效。
+    if let (Some(v), Some(p)) = (view_target, need) {
+        if has_priv(db, user, v, p)? {
+            return Ok(());
+        }
+    }
+
+    // ⑧ 表级 ACL
     match (touched, need) {
         (Some(t), Some(p)) => {
             if has_priv(db, user, t, p)? {
@@ -796,7 +829,7 @@ fn authorize(
 ///   3. 表名换成基表名
 /// 其余子句（DISTINCT / GROUP BY / HAVING / ORDER BY / LIMIT）原样下推，
 /// 因为建视图时已经拒绝了会让合并失效的写法。
-fn expand_views(stmt: Statement, db: &Database) -> Result<Statement, String> {
+fn expand_views(stmt: Statement, db: &Database) -> Result<(Statement, Option<String>), String> {
     // ① 视图只读：写操作在入口就拒，别等到 open_table 报「表不存在」
     let write_target = match &stmt {
         Statement::Insert { table, .. }
@@ -808,21 +841,21 @@ fn expand_views(stmt: Statement, db: &Database) -> Result<Statement, String> {
         if load_view(db, &t)?.is_some() {
             return Err(format!("view '{}' is read-only", t));
         }
-        return Ok(stmt);
+        return Ok((stmt, None));
     }
 
     // ② 只有 SELECT 需要展开；其它语句原样返回
     let target = match &stmt {
         Statement::Select { table, .. } => table.clone(),
-        _ => return Ok(stmt),
+        _ => return Ok((stmt, None)),
     };
     // 是普通表 → 不动
     if db.get_table_meta(&target).is_some() {
-        return Ok(stmt);
+        return Ok((stmt, None));
     }
     // 既不是表也不是视图 → 原样返回，让 execute_select 报原来的错误文案
     let Some(meta) = load_view(db, &target)? else {
-        return Ok(stmt);
+        return Ok((stmt, None));
     };
 
     let Statement::Select {
@@ -899,17 +932,20 @@ fn expand_views(stmt: Statement, db: &Database) -> Result<Statement, String> {
         (None, b) => b,
     };
 
-    Ok(Statement::Select {
-        distinct,
-        columns: out_cols,
-        table: inner_table,
-        joins: vec![],
-        filter: merged_filter,
-        group_by,
-        having,
-        order_by,
-        limit,
-    })
+    Ok((
+        Statement::Select {
+            distinct,
+            columns: out_cols,
+            table: inner_table,
+            joins: vec![],
+            filter: merged_filter,
+            group_by,
+            having,
+            order_by,
+            limit,
+        },
+        Some(target),
+    ))
 }
 
 
@@ -920,12 +956,12 @@ pub fn execute(
     accounts: Option<&mut Database>,
     session: &mut Session,
 ) -> Result<ResultSet, String> {
-    // 视图展开必须在 authorize 之前：
-    // 展开后 touched 就是基表，权限闸门天然做到「能看视图 ⟺ 能看基表」。
+    // 视图展开必须在 authorize 之前：展开后 touched 是基表，表级权限才有名字可判。
+    // 但展开会把视图名抹掉，所以把它单独带出来，让闸门能多判一条「视图级授权」。
     // db 以 & 传入，调用结束后可变借用立刻解冻，下面 authorize 借用不受影响。
-    let stmt = expand_views(stmt, db)?;
+    let (stmt, view_target) = expand_views(stmt, db)?;
     // 这里把 &mut 降级成 & 送进 authorize：两个不可变借用可以共存
-    authorize(&stmt, db, accounts.as_deref(), session)?;
+    authorize(&stmt, db, accounts.as_deref(), session, view_target.as_deref())?;
     match stmt {
         Statement::CreateTable { name, columns } => {
             execute_create_table(name, columns, db)
@@ -1307,6 +1343,26 @@ fn execute_drop_view(name: String, db: &mut Database, session: &mut Session) -> 
 
     views.delete(rid, db.txn_mgr(), session.txn_id)
         .map_err(|e| format!("drop view failed: {}", e))?;
+    // 视图删了，它的授权记录一并清掉。
+    // 不清的话：DROP VIEW v1 之后再造一个同名 v1，旧授权会自己生效 —— 就是幽灵权限。
+    drop(views);
+    if db.get_table_meta(PRIVS_TABLE).is_some() {
+        let mut privs_tbl = db.open_table(PRIVS_TABLE).map_err(|e| e.to_string())?;
+        let mut stale: Vec<RowId> = Vec::new();
+        for (prid, rec) in privs_tbl.scan_all().map_err(|e| e.to_string())? {
+            let vals = decode_row(&privs_tbl, &rec)?;
+            if let Some(Value::Str(t)) = vals.get(2) {
+                if t.as_str() == name {
+                    stale.push(prid);
+                }
+            }
+        }
+        for prid in stale {
+            privs_tbl
+                .delete(prid, db.txn_mgr(), session.txn_id)
+                .map_err(|e| format!("drop view cleanup failed: {}", e))?;
+        }
+    }
     Ok(ResultSet::Ok)
 }
 fn execute_insert(
@@ -3817,7 +3873,59 @@ mod tests {
     }
 
     #[test]
-    fn test_e2e_view_acl_uses_base_table() {
+    fn test_e2e_create_table_rejects_view_name() {
+        let _guard = db_lock();
+        let mut db = open_test_db();
+        let mut session = Session::new();
+
+        exec_sql(&mut db, &mut session,
+                 "CREATE TABLE nst_t (id INT PRIMARY KEY, name VARCHAR(20))").unwrap();
+        exec_sql(&mut db, &mut session, "INSERT INTO nst_t VALUES (1, 'a')").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE VIEW nst_v AS SELECT id, name FROM nst_t").unwrap();
+
+        // ① 表名和视图名共用一个命名空间：建表不能抢视图的名字
+        assert_err_contains(exec_sql(&mut db, &mut session, "CREATE TABLE nst_v (id INT)"),
+                            "is a view, use DROP VIEW");
+
+        // ② 拒绝之后视图没被破坏，照样能查
+        match exec_sql(&mut db, &mut session, "SELECT * FROM nst_v").unwrap() {
+            ResultSet::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+            other => panic!("expected Rows, got {:?}", other),
+        }
+
+        // ③ 反方向（建视图抢表名）仍然由 execute_create_view 拦，行为不变
+        assert_err_contains(exec_sql(&mut db, &mut session, "CREATE VIEW nst_t AS SELECT id FROM nst_t"),
+                            "already exists");
+
+        let _ = db.shutdown();
+    }
+
+    #[test]
+    fn test_e2e_drop_view_frees_the_name_for_table() {
+        let _guard = db_lock();
+        let mut db = open_test_db();
+        let mut session = Session::new();
+
+        exec_sql(&mut db, &mut session, "CREATE TABLE fr_t (id INT PRIMARY KEY)").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE VIEW fr_v AS SELECT id FROM fr_t").unwrap();
+        assert_err_contains(exec_sql(&mut db, &mut session, "CREATE TABLE fr_v (id INT)"),
+                            "is a view");
+
+        // 视图删掉之后名字就空出来了，同名建表应当成功 ——
+        // 检查是「当前是否被视图占用」，不是「曾经被占用过」
+        exec_sql(&mut db, &mut session, "DROP VIEW fr_v").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE TABLE fr_v (id INT PRIMARY KEY)").unwrap();
+        exec_sql(&mut db, &mut session, "INSERT INTO fr_v VALUES (7)").unwrap();
+        match exec_sql(&mut db, &mut session, "SELECT * FROM fr_v").unwrap() {
+            ResultSet::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+            other => panic!("expected Rows, got {:?}", other),
+        }
+
+        let _ = db.shutdown();
+    }
+
+    #[test]
+    fn test_e2e_view_acl_base_and_view_level() {
         let _guard = db_lock();
         let mut db = open_test_db();
         let mut session = Session::new();
@@ -3832,7 +3940,7 @@ mod tests {
         exec_sql(&mut db, &mut session, "CREATE USER bob PASSWORD 'pw456'").unwrap();
         exec_sql(&mut db, &mut session, "LOGIN bob PASSWORD 'pw456'").unwrap();
 
-        // ① bob 没有基表权限 → 视图也查不了（视图不是越权通道）
+        // ① bob 既没有基表权限也没有视图权限 → 查不了（视图不会白送一条通道）
         assert_err_contains(exec_sql(&mut db, &mut session, "SELECT * FROM aclv_v"),
                             "permission denied: SELECT");
 
@@ -3856,10 +3964,152 @@ mod tests {
         assert_err_contains(exec_sql(&mut db, &mut session, "SELECT * FROM aclv_v"),
                             "permission denied: SELECT");
 
-        // ⑤ 视图没有独立权限：GRANT ON view 不成立
+        // ⑤ 视图也能单独授权：只授视图，不授基表
         exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
-        assert_err_contains(exec_sql(&mut db, &mut session, "GRANT SELECT ON aclv_v TO bob"),
+        exec_sql(&mut db, &mut session, "GRANT SELECT ON aclv_v TO bob").unwrap();
+        exec_sql(&mut db, &mut session, "LOGIN bob PASSWORD 'pw456'").unwrap();
+        match exec_sql(&mut db, &mut session, "SELECT * FROM aclv_v").unwrap() {
+            ResultSet::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+            other => panic!("expected Rows, got {:?}", other),
+        }
+        // 视图只读，写权限在授权这一步就拒
+        exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
+        assert_err_contains(exec_sql(&mut db, &mut session, "GRANT INSERT ON aclv_v TO bob"),
+                            "only SELECT can be granted");
+
+        let _ = db.shutdown();
+    }
+
+    #[test]
+    fn test_e2e_view_grant_without_base_priv() {
+        let _guard = db_lock();
+        let mut db = open_test_db();
+        let mut session = Session::new();
+
+        exec_sql(&mut db, &mut session,
+                 "CREATE TABLE vg_t (id INT PRIMARY KEY, name VARCHAR(20))").unwrap();
+        exec_sql(&mut db, &mut session, "INSERT INTO vg_t VALUES (1, '甲')").unwrap();
+        exec_sql(&mut db, &mut session, "INSERT INTO vg_t VALUES (2, '乙')").unwrap();
+        exec_sql(&mut db, &mut session,
+                 "CREATE VIEW vg_v AS SELECT id, name FROM vg_t WHERE id = 1").unwrap();
+
+        exec_sql(&mut db, &mut session, "CREATE USER alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE USER bob PASSWORD 'pw456'").unwrap();
+        // 只授视图，基表一条权限都不给
+        exec_sql(&mut db, &mut session, "GRANT SELECT ON vg_v TO bob").unwrap();
+
+        exec_sql(&mut db, &mut session, "LOGIN bob PASSWORD 'pw456'").unwrap();
+        // ① 视图能查，而且只看到视图过滤出来的那一行
+        match exec_sql(&mut db, &mut session, "SELECT * FROM vg_v").unwrap() {
+            ResultSet::Rows { columns, rows } => {
+                assert_eq!(columns, vec!["id".to_string(), "name".to_string()]);
+                assert_eq!(rows.len(), 1);
+            }
+            other => panic!("expected Rows, got {:?}", other),
+        }
+        // ② 基表进不去 —— 「只让某人看一部分」就靠这一条成立
+        assert_err_contains(exec_sql(&mut db, &mut session, "SELECT * FROM vg_t"),
+                            "permission denied: SELECT on table 'vg_t'");
+        // ③ 写也进不去
+        assert_err_contains(exec_sql(&mut db, &mut session, "INSERT INTO vg_t VALUES (3, '丙')"),
+                            "permission denied: INSERT on table 'vg_t'");
+
+        let _ = db.shutdown();
+    }
+
+    #[test]
+    fn test_e2e_view_grant_rejects_write_and_unknown() {
+        let _guard = db_lock();
+        let mut db = open_test_db();
+        let mut session = Session::new();
+
+        exec_sql(&mut db, &mut session, "CREATE TABLE vw_t (id INT PRIMARY KEY)").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE VIEW vw_v AS SELECT id FROM vw_t").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE USER alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
+
+        // ① 视图只读：三种写权限在授权这一步就拒
+        assert_err_contains(exec_sql(&mut db, &mut session, "GRANT INSERT ON vw_v TO alice"),
+                            "only SELECT can be granted");
+        assert_err_contains(exec_sql(&mut db, &mut session, "GRANT UPDATE ON vw_v TO alice"),
+                            "only SELECT can be granted");
+        assert_err_contains(exec_sql(&mut db, &mut session, "GRANT DELETE ON vw_v TO alice"),
+                            "only SELECT can be granted");
+        // ② 目标既不是表也不是视图 → 还是老报错，不留幽灵权限
+        assert_err_contains(exec_sql(&mut db, &mut session, "GRANT SELECT ON vw_nosuch TO alice"),
                             "does not exist");
+        // ③ 合法目标照常成功：实表任意权限、视图只能 SELECT
+        exec_sql(&mut db, &mut session, "GRANT INSERT ON vw_t TO alice").unwrap();
+        exec_sql(&mut db, &mut session, "GRANT SELECT ON vw_v TO alice").unwrap();
+
+        let _ = db.shutdown();
+    }
+
+    #[test]
+    fn test_e2e_drop_view_clears_grants() {
+        let _guard = db_lock();
+        let mut db = open_test_db();
+        let mut session = Session::new();
+
+        exec_sql(&mut db, &mut session, "CREATE TABLE vd_t (id INT PRIMARY KEY)").unwrap();
+        exec_sql(&mut db, &mut session, "INSERT INTO vd_t VALUES (1)").unwrap();
+        exec_sql(&mut db, &mut session, "INSERT INTO vd_t VALUES (2)").unwrap();
+        exec_sql(&mut db, &mut session,
+                 "CREATE VIEW vd_v AS SELECT id FROM vd_t WHERE id = 1").unwrap();
+
+        exec_sql(&mut db, &mut session, "CREATE USER alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE USER bob PASSWORD 'pw456'").unwrap();
+        exec_sql(&mut db, &mut session, "GRANT SELECT ON vd_v TO bob").unwrap();
+
+        exec_sql(&mut db, &mut session, "LOGIN bob PASSWORD 'pw456'").unwrap();
+        match exec_sql(&mut db, &mut session, "SELECT * FROM vd_v").unwrap() {
+            ResultSet::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+            other => panic!("expected Rows, got {:?}", other),
+        }
+
+        // 删掉再建同名视图：旧授权必须一起清掉，否则就是幽灵权限
+        exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "DROP VIEW vd_v").unwrap();
+        exec_sql(&mut db, &mut session,
+                 "CREATE VIEW vd_v AS SELECT id FROM vd_t WHERE id = 2").unwrap();
+
+        exec_sql(&mut db, &mut session, "LOGIN bob PASSWORD 'pw456'").unwrap();
+        assert_err_contains(exec_sql(&mut db, &mut session, "SELECT * FROM vd_v"),
+                            "permission denied: SELECT");
+
+        let _ = db.shutdown();
+    }
+
+    #[test]
+    fn test_e2e_view_grant_revoke_takes_effect() {
+        let _guard = db_lock();
+        let mut db = open_test_db();
+        let mut session = Session::new();
+
+        exec_sql(&mut db, &mut session, "CREATE TABLE vr2_t (id INT PRIMARY KEY)").unwrap();
+        exec_sql(&mut db, &mut session, "INSERT INTO vr2_t VALUES (1)").unwrap();
+        exec_sql(&mut db, &mut session,
+                 "CREATE VIEW vr2_v AS SELECT id FROM vr2_t").unwrap();
+
+        exec_sql(&mut db, &mut session, "CREATE USER alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "CREATE USER bob PASSWORD 'pw456'").unwrap();
+        exec_sql(&mut db, &mut session, "GRANT SELECT ON vr2_v TO bob").unwrap();
+
+        exec_sql(&mut db, &mut session, "LOGIN bob PASSWORD 'pw456'").unwrap();
+        match exec_sql(&mut db, &mut session, "SELECT * FROM vr2_v").unwrap() {
+            ResultSet::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+            other => panic!("expected Rows, got {:?}", other),
+        }
+
+        // 收回视图权限后立刻失效
+        exec_sql(&mut db, &mut session, "LOGIN alice PASSWORD 'pw123'").unwrap();
+        exec_sql(&mut db, &mut session, "REVOKE SELECT ON vr2_v FROM bob").unwrap();
+        exec_sql(&mut db, &mut session, "LOGIN bob PASSWORD 'pw456'").unwrap();
+        assert_err_contains(exec_sql(&mut db, &mut session, "SELECT * FROM vr2_v"),
+                            "permission denied: SELECT");
 
         let _ = db.shutdown();
     }
