@@ -27,10 +27,6 @@ pub struct Page {
 
     /// 脏标记：内存中修改了但还没写回磁盘时为 true
     pub is_dirty: bool,
-
-    /// 引用位（Clock 算法用）：每次被访问时置 true，
-    /// 时钟指针扫过时会清除，连续两轮没被访问的页会被淘汰
-    pub reference_bit: bool,
 }
 
 impl Page {
@@ -40,7 +36,6 @@ impl Page {
             id,
             data: [0u8; PAGE_SIZE],
             is_dirty: false,
-            reference_bit: false,
         }
     }
     /// 读取页数据中指定范围的字节切片
