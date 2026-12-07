@@ -42,7 +42,11 @@ const FIRST_CATALOG_PAGE_ID: PageId = 2;
 const CATALOG_MAGIC: u32 = 0x4341544C; // "CATL"
 
 /// Catalog 版本号
-const CATALOG_VERSION: u32 = 1;
+///
+/// v1 → v2：表条目末尾增加 CHECK 约束段（`[u16 条数][每条 u16 长度 + 文本]`）。
+/// 读 v1 文件时不会去读这一段，CHECK 从列定义里提升，因此旧库可以直接打开；
+/// 下次 flush 自动升级成 v2。
+const CATALOG_VERSION: u32 = 2;
 
 /// Catalog 页内头部（不含 PageHeader）
 /// magic(4) + version(4) + table_count(4) + next_page_id(4) = 16 bytes
@@ -66,6 +70,12 @@ pub struct TableMeta {
     pub record_count: u32,
     /// 该表所有数据页的页号列表（可能不连续）
     pub data_pages: Vec<PageId>,
+    /// 表级 CHECK 约束的条件文本（每条一个表达式，比如 `(age >= 18)`）
+    ///
+    /// 存文本而不是 AST：AST 每加一个变体二进制格式就要升版本，
+    /// 文本只要 lexer/parser 能读回来就永远兼容。
+    /// CATALOG_VERSION 1 的旧文件没有这一段，读出来是空 Vec。
+    pub checks: Vec<String>,
 }
 
 impl TableMeta {
@@ -91,11 +101,24 @@ impl TableMeta {
             buf.extend_from_slice(&col.serialize());
         }
 
+        // 表级 CHECK 约束（CATALOG_VERSION >= 2）
+        // [u16 条数][每条: u16 长度 + 文本]
+        buf.extend_from_slice(&(self.checks.len() as u16).to_le_bytes());
+        for cond in &self.checks {
+            let cb = cond.as_bytes();
+            buf.extend_from_slice(&(cb.len() as u16).to_le_bytes());
+            buf.extend_from_slice(cb);
+        }
+
         buf
     }
 
-    /// 反序列化表元数据
-    pub fn deserialize(data: &[u8], offset: &mut usize) -> std::io::Result<Self> {
+    /// 反序列化表元数据。
+    ///
+    /// `version` 是所在 Catalog 页的格式版本：1 号格式没有表级 CHECK 段，
+    /// CHECK 挂在 `Column::check` 上；2 号格式多了末尾的 checks 段。
+    /// 必须按版本分支读，否则读旧库时会把下一条表的字节当成 CHECK 条数。
+    pub fn deserialize(data: &[u8], offset: &mut usize, version: u32) -> std::io::Result<Self> {
         if *offset + 2 > data.len() {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Not enough data for table name length"));
         }
@@ -149,6 +172,38 @@ impl TableMeta {
             columns.push(col);
         }
 
+        // 表级 CHECK 约束
+        let checks = if version >= 2 {
+            if *offset + 2 > data.len() {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Not enough data for check count"));
+            }
+            let n = u16::from_le_bytes(data[*offset..*offset + 2].try_into().unwrap()) as usize;
+            *offset += 2;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                if *offset + 2 > data.len() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Not enough data for check length"));
+                }
+                let len = u16::from_le_bytes(data[*offset..*offset + 2].try_into().unwrap()) as usize;
+                *offset += 2;
+                if *offset + len > data.len() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Not enough data for check text"));
+                }
+                let s = std::str::from_utf8(&data[*offset..*offset + len])
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("check text: {}", e)))?
+                    .to_string();
+                *offset += len;
+                v.push(s);
+            }
+            v
+        } else {
+            // 1 号格式：CHECK 存在列上，读出来提升为表级，不丢约束。
+            // 顺手把列上的副本清掉：下次 flush 就只写 checks 段，不会两份并存。
+            let promoted: Vec<String> = columns.iter().filter_map(|c| c.check.clone()).collect();
+            for col in &mut columns { col.check = None; }
+            promoted
+        };
+
         Ok(Self {
             name,
             columns,
@@ -156,6 +211,7 @@ impl TableMeta {
             page_count,
             record_count,
             data_pages,
+            checks,
         })
     }
 }
@@ -238,13 +294,13 @@ impl Catalog {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Not enough data for catalog page header"));
         }
 
-        let _version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
         let table_count = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let next_page_id = u32::from_le_bytes(data[12..16].try_into().unwrap());
 
         let mut offset = CATALOG_PAGE_HEADER_SIZE;
         for _ in 0..table_count {
-            let meta = TableMeta::deserialize(data, &mut offset)?;
+            let meta = TableMeta::deserialize(data, &mut offset, version)?;
             tables.insert(meta.name.clone(), meta);
         }
 
@@ -403,11 +459,12 @@ impl Catalog {
         Ok(())
     }
 
-    /// 创建一张新表
+    /// 创建一张新表。`checks` 是表级 CHECK 条件，空 Vec = 无约束。
     pub fn create_table(
         &mut self,
         name: String,
         columns: Vec<Column>,
+        checks: Vec<crate::sql::ast::Expr>,
         free_mgr: &mut FreePageManager,
     ) -> std::io::Result<Table> {
         if self.tables.contains_key(&name) {
@@ -432,7 +489,7 @@ impl Catalog {
         };
 
         // 创建 Table（自动初始化 Slotted Page 页头）
-        let table = Table::new(name.clone(), columns.clone(), first_data_page, self.buffer_pool.clone())?;
+        let table = Table::new(name.clone(), columns.clone(), first_data_page, self.buffer_pool.clone(), checks)?;
 
         {
             let page_ref = self.buffer_pool.fetch_page(first_data_page)?;
@@ -454,6 +511,8 @@ impl Catalog {
             page_count: 1,
             record_count: 0,
             data_pages: vec![first_data_page],
+            // 存文本形态：打开表时再解析回 AST
+            checks: table.checks().iter().map(|r| r.raw.clone()).collect(),
         };
         self.tables.insert(name, meta);
         self.dirty = true;
@@ -533,6 +592,60 @@ mod tests {
     use crate::recovery::log_manager::LogManager;
     use crate::storage::disk_manager::DiskManager;
 
+    /// CATALOG_VERSION 2 的表条目：checks 段要能原样往返
+    #[test]
+    fn test_table_meta_checks_roundtrip() {
+        let meta = TableMeta {
+            name: "t".into(),
+            columns: vec![Column::int("id"), Column::int("age")],
+            first_data_page: 3,
+            page_count: 1,
+            record_count: 0,
+            data_pages: vec![3],
+            checks: vec!["(age >= 18)".into(), "((age >= 18) AND (age <= 65))".into()],
+        };
+
+        let buf = meta.serialize();
+        let mut off = 0usize;
+        let back = TableMeta::deserialize(&buf, &mut off, 2).unwrap();
+
+        assert_eq!(back.checks, meta.checks);
+        assert_eq!(back.name, "t");
+        assert_eq!(off, buf.len(), "读完 checks 段应恰好到条目末尾");
+    }
+
+    /// CATALOG_VERSION 1 的表条目：末尾没有 checks 段，列上带着 CHECK。
+    /// 读的时候必须（a）不去读不存在的段，（b）把列上的约束提升到表级。
+    #[test]
+    fn test_v1_entry_promotes_column_check() {
+        // 手工拼 v1 字节：模拟一个真实存在的旧库
+        let mut col = Column::int("age");
+        col.check = Some("(age >= 18)".into());
+        let cols = vec![col];
+
+        let name = b"t";
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&3u32.to_le_bytes());   // first_data_page
+        buf.extend_from_slice(&1u32.to_le_bytes());   // page_count
+        buf.extend_from_slice(&0u32.to_le_bytes());   // record_count
+        buf.extend_from_slice(&1u16.to_le_bytes());   // data_pages 数量
+        buf.extend_from_slice(&3u32.to_le_bytes());   // data_pages[0]
+        buf.extend_from_slice(&(cols.len() as u16).to_le_bytes());
+        for c in &cols {
+            buf.extend_from_slice(&c.serialize());
+        }
+        // 注意：这里不写 checks 段
+
+        let mut off = 0usize;
+        let meta = TableMeta::deserialize(&buf, &mut off, 1).unwrap();
+
+        assert_eq!(meta.checks, vec!["(age >= 18)".to_string()], "旧格式的列级 CHECK 应提升为表级");
+        assert!(meta.columns[0].check.is_none(), "提升之后列上不该再留副本");
+        assert_eq!(off, buf.len(), "v1 条目应恰好读到末尾，不能多吃字节");
+    }
+
     // 每个测试用自己的文件：测试默认并行跑，共用一个固定文件名时
     // 一个测试的 remove_file 会删掉另一个正在写的文件，报 PermissionDenied
     fn setup(tag: &str) -> (Arc<BufferPool>, FreePageManager) {
@@ -576,7 +689,7 @@ mod tests {
             Column::varchar("name", 50).not_null().default_varchar("unknown"),
         ];
 
-        let _table = catalog.create_table("users".into(), cols.clone(), &mut fpm).unwrap();
+        let _table = catalog.create_table("users".into(), cols.clone(), Vec::new(), &mut fpm).unwrap();
 
         let tables = catalog.list_tables();
         assert_eq!(tables, vec!["users"]);
@@ -593,8 +706,8 @@ mod tests {
         let mut catalog = Catalog::new(bp);
 
         let cols = vec![Column::int("id")];
-        let _t1 = catalog.create_table("test".into(), cols.clone(), &mut fpm).unwrap();
-        let result = catalog.create_table("test".into(), cols, &mut fpm);
+        let _t1 = catalog.create_table("test".into(), cols.clone(), Vec::new(), &mut fpm).unwrap();
+        let result = catalog.create_table("test".into(), cols, Vec::new(), &mut fpm);
         assert!(result.is_err());
     }
 
@@ -604,7 +717,7 @@ mod tests {
         let mut catalog = Catalog::new(bp);
 
         let cols = vec![Column::int("id")];
-        let _t = catalog.create_table("temp".into(), cols, &mut fpm).unwrap();
+        let _t = catalog.create_table("temp".into(), cols, Vec::new(), &mut fpm).unwrap();
         assert_eq!(catalog.list_tables().len(), 1);
 
         catalog.drop_table("temp", &mut fpm).unwrap();
@@ -620,7 +733,7 @@ mod tests {
             Column::int("id").not_null().auto_increment(),
             Column::varchar("name", 100).default_varchar("N/A"),
         ];
-        let _t = catalog.create_table("persist_test".into(), cols.clone(), &mut fpm).unwrap();
+        let _t = catalog.create_table("persist_test".into(), cols.clone(), Vec::new(), &mut fpm).unwrap();
 
         // 模拟重启：重新加载 Catalog
         let catalog2 = Catalog::load(bp).unwrap();
@@ -644,7 +757,7 @@ mod tests {
                 Column::varchar(&format!("col_{}", i), 20),
             ];
             let table_name = format!("table_{:03}", i);
-            let _t = catalog.create_table(table_name, cols, &mut fpm).unwrap();
+            let _t = catalog.create_table(table_name, cols, Vec::new(), &mut fpm).unwrap();
         }
 
         assert_eq!(catalog.list_tables().len(), num_tables);

@@ -37,7 +37,8 @@ Java 客户端在**同一仓库的 `dev-client` 分支**（worktree 为 `../simp
 | 功能 | 状态 | 说明 |
 |---|---|---|
 | 创建数据库 | ✅ | `CREATE DATABASE` / `DROP DATABASE` / `USE`；每库独立 `.db` + `.log`，按需懒加载 |
-| 创建表 | ✅ | `CREATE TABLE`，支持 `INT` / `VARCHAR(n)` 两类型，列约束 `PRIMARY KEY` / `UNIQUE` / `NOT NULL` / `DEFAULT` |
+| 创建表 | ✅ | `CREATE TABLE`，支持 `INT` / `VARCHAR(n)` 两类型，列约束 `PRIMARY KEY` / `UNIQUE` / `NOT NULL` / `DEFAULT`；表级 `CHECK` 见下行 |
+| 完整性约束 | ✅ | `CHECK`，列级 `age INT CHECK (age >= 18)` 与表级 `CHECK (lo <= hi)` 两种写法等价，统一存成表级约束；条件可跨列、可用 `AND`/`OR`/`NOT`/`LIKE`/`IS NULL`。`INSERT` 与 `UPDATE` 都校验，`NULL` 参与比较得 unknown 时按标准放过 |
 | 表数据基本操作 | ✅ | `INSERT` / `SELECT` / `UPDATE` / `DELETE` / `TRUNCATE TABLE` |
 | 单表查询 | ✅ | `WHERE`（比较、`AND`/`OR`/`NOT`、`LIKE`、`IS [NOT] NULL`）、`ORDER BY`、`LIMIT`、`DISTINCT`、聚合（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`）、`GROUP BY`、`HAVING` |
 | 连接查询 | ✅ | 多表内连接，`JOIN ... ON`，递归拼接带 ON 剪枝 |
@@ -235,11 +236,11 @@ Java 侧（`dev-client` 分支的 `client-app`）不使用 JDBC，直接按上�
 1. **无索引**。查询一律全表扫描，多表连接是嵌套循环（三表近似 O(n³)）。任务书第 6 页将索引列为可选，第 17 页将其写入要求清单，两处口径不一致；本项目按「可选」处理，未实现。
 2. **并发是串行的**。`server` 用一把全局互斥锁保护 `DbRegistry`，所有连接、所有库串行执行。正确性有保证，吞吐上限为单核顺序执行，无可并行的读。
 3. **协议无加密无压缩**。明文 TAB 文本，可读性优先；未做 TLS，未做压缩。
-4. **`UPDATE` 非原地修改**。实现为「删除旧行 + 插入新行」，页内会留下可复用空洞；附加功能 1 中「原地修改」一条未满足。
+4. **`UPDATE` 优先原地覆盖**。新记录长度不超过旧记录时原地改写；只有记录变长（如 `VARCHAR` 改得更长）才退化为「删除旧行 + 插入新行」，后者会在页内留下可复用空洞。
 5. **WAL 无检查点、无日志截断**。日志只增不减，长期运行会持续增长，需手动清理或重启归档。
 6. **`DEFAULT` 值受 `u32` 限制**。列默认值以 `DefaultVal::Int(u32)` 存储，且解析处是 `n as u32`：`DEFAULT -1` 会变成 `4294967295`，`DEFAULT 5000000000` 同样回绕。DDL 阶段既不校验范围，也不校验默认值与列类型是否匹配（`INT` 列 `DEFAULT 'abc'` 会被接受，错误延迟到写入该列时才暴露）。
 7. **视图列名是创建时刻的快照**。基表列被 `RENAME COLUMN` 后，视图会在下次查询时报 `column 'x' not found`，与基表被 `DROP` 时的延迟失效行为一致；未做级联更新。
-8. **SQL 子集**。无子查询、无 `UNION`、无 `ALTER TABLE ADD/DROP COLUMN`、无外键、无 `CHECK` 约束；类型仅 `INT` 与 `VARCHAR(n)`。**不支持表别名**（`FROM users u`、`FROM users AS u` 均报语法错误）与逗号连接（`FROM a, b`），多表连接必须写成 `FROM a JOIN b ON a.x = b.x` 并用全限定列名。
+8. **SQL 子集**。无子查询、无 `UNION`、无 `ALTER TABLE ADD/DROP COLUMN`、无外键；类型仅 `INT` 与 `VARCHAR(n)`。**不支持表别名**（`FROM users u`、`FROM users AS u` 均报语法错误）与逗号连接（`FROM a, b`），多表连接必须写成 `FROM a JOIN b ON a.x = b.x` 并用全限定列名。`CHECK` 的边界：不支持 `IN (...)` 列表（可写成 `a = 1 OR a = 2`），不支持建表之后增删约束（无 `ALTER TABLE ... ADD/DROP CHECK`），`DESCRIBE` 不显示约束（约束存在 Catalog 里，可通过 `SHOW` 之外的方式验证，例如插入一行看是否被拒）。
 9. **口令哈希非 KDF**。FNV-1a 64 位、无盐无迭代，仅满足教学演示，不可用于生产；客户端侧算法需与引擎保持一致才能登录。
 
 ---

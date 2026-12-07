@@ -128,6 +128,7 @@ impl Lexer {
                     "NULL" => Ok(Token::Null),
                     "UNIQUE" => Ok(Token::Unique),
                     "DEFAULT" => Ok(Token::Default),
+                    "CHECK" => Ok(Token::Check),
                     "AS" => Ok(Token::As),
                     "DISTINCT" => Ok(Token::Distinct),
                     // 聚合函数名也收进关键字表：

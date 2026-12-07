@@ -44,6 +44,7 @@ fn record_count_survives_restart_and_auto_increment_continues() {
                 Column::int("id").primary_key().auto_increment(),
                 Column::varchar("n", 20),
             ],
+            Vec::new(),
         )
         .unwrap();
         let mut t = db.open_table("t").unwrap();

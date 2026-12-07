@@ -4,9 +4,15 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     /// CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(50))
+    ///
+    /// `checks` 是表级 CHECK 条件列表：列级写法 `age INT CHECK (age >= 18)`
+    /// 和独立写法 `CHECK (start_date <= end_date)` 都归到这里统一存。
+    /// 之所以不在 `ColumnDef` 上挂一个 check，是因为 CHECK 可以跨列，
+    /// 挂在单列上表达不了 `a <= b` 这种约束。
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+        checks: Vec<Expr>,
     },
     /// DROP TABLE users
     /// DROP TABLE users
@@ -181,6 +187,74 @@ pub enum LitValue {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinOp {
     Eq, Neq, Lt, Le, Gt, Ge,
+}
+
+/// 表达式里有没有聚合函数。
+///
+/// CHECK 约束里不允许写聚合：约束是"对每一行成立"，而聚合是"对一组算一个值"，
+/// 两者语义上打架。在解析阶段就拦掉，免得等到插入时才报一个看不懂的列名错误。
+pub fn expr_contains_aggregate(e: &Expr) -> bool {
+    match e {
+        Expr::Aggregate { .. } => true,
+        Expr::Column(_) | Expr::QualifiedColumn { .. } | Expr::Literal(_) => false,
+        Expr::BinOp { left, right, .. } => {
+            expr_contains_aggregate(left) || expr_contains_aggregate(right)
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            expr_contains_aggregate(a) || expr_contains_aggregate(b)
+        }
+        Expr::Not(a) => expr_contains_aggregate(a),
+        Expr::Like { expr, .. } | Expr::IsNull { expr, .. } => expr_contains_aggregate(expr),
+    }
+}
+
+/// 把表达式还原成 SQL 文本，供 Catalog 持久化。
+///
+/// 为什么存文本而不是 AST 二进制：AST 里每加一个变体，二进制格式就要跟着改一次，
+/// 而文本只要 lexer/parser 能读回来就永远兼容。代价是打开表时要重新解析一遍
+/// （每张表一次，不在每行上）。
+///
+/// 所有二元/逻辑节点一律输出括号形式，避免"重新解析时优先级变了"这种坑；
+/// 括号在 `parse_primary` 里是被支持的。
+pub fn expr_to_sql(e: &Expr) -> String {
+    match e {
+        Expr::Column(name) => name.clone(),
+        Expr::QualifiedColumn { table, col } => format!("{}.{}", table, col),
+        Expr::Literal(LitValue::Number(n)) => n.to_string(),
+        // 单引号按 SQL 习惯双写转义，lexer 那边认这个规则
+        Expr::Literal(LitValue::Str(s)) => format!("'{}'", s.replace('\'', "''")),
+        Expr::Literal(LitValue::Null) => "NULL".to_string(),
+        Expr::BinOp { left, op, right } => {
+            let op = match op {
+                BinOp::Eq => "=",
+                BinOp::Neq => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+            };
+            format!("({} {} {})", expr_to_sql(left), op, expr_to_sql(right))
+        }
+        Expr::And(a, b) => format!("({} AND {})", expr_to_sql(a), expr_to_sql(b)),
+        Expr::Or(a, b) => format!("({} OR {})", expr_to_sql(a), expr_to_sql(b)),
+        Expr::Not(a) => format!("(NOT {})", expr_to_sql(a)),
+        Expr::Like { expr, pattern } => {
+            format!("({} LIKE '{}')", expr_to_sql(expr), pattern.replace('\'', "''"))
+        }
+        Expr::IsNull { expr, negated } => {
+            format!("({} IS {}NULL)", expr_to_sql(expr), if *negated { "NOT " } else { "" })
+        }
+        Expr::Aggregate { func, column } => {
+            let f = match func {
+                AggFunc::Sum => "SUM",
+                AggFunc::Count => "COUNT",
+                AggFunc::Avg => "AVG",
+                AggFunc::Min => "MIN",
+                AggFunc::Max => "MAX",
+            };
+            format!("{}({})", f, column)
+        }
+    }
 }
 
 /// 表级权限。四个变体都是"无数据"的，所以可以 Copy。

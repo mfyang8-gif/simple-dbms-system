@@ -451,60 +451,81 @@ impl Parser {
         self.expect(&Token::LParen)?;
 
         let mut columns = Vec::new();
+        let mut checks: Vec<Expr> = Vec::new();
         loop {
-            let col_name = self.expect_ident()?;
-            // 类型
-            let data_type = match self.advance() {
-                Token::Int => DataType::Int,
-                Token::Varchar => {
-                    self.expect(&Token::LParen)?;
-                    let size = match self.advance() {
-                        Token::Number(n) => n as usize,
-                        tok => return Err(format!("expected varchar size, got {:?}", tok)),
-                    };
-                    self.expect(&Token::RParen)?;
-                    DataType::Varchar(size)
+            // 表级约束条目：CHECK ( a <= b )。与列定义的唯一区别是开头就是 CHECK。
+            if self.peek() == &Token::Check {
+                checks.push(self.parse_check_clause()?);
+            } else {
+                let col_name = self.expect_ident()?;
+                // 类型
+                let data_type = match self.advance() {
+                    Token::Int => DataType::Int,
+                    Token::Varchar => {
+                        self.expect(&Token::LParen)?;
+                        let size = match self.advance() {
+                            Token::Number(n) => n as usize,
+                            tok => return Err(format!("expected varchar size, got {:?}", tok)),
+                        };
+                        self.expect(&Token::RParen)?;
+                        DataType::Varchar(size)
+                    }
+                    tok => return Err(format!("expected type, got {:?}", tok)),
+                };
+                // 可选约束：PRIMARY KEY / NOT NULL / UNIQUE / DEFAULT <值> / CHECK (...)
+                let mut primary_key = false;
+                let mut not_null = false;
+                let mut unique = false;
+                let mut default: Option<LitValue> = None;
+                loop {
+                    if self.peek() == &Token::Primary {
+                        self.advance();
+                        self.expect(&Token::Key)?;
+                        primary_key = true;
+                    } else if self.peek() == &Token::Not {
+                        self.advance();
+                        self.expect(&Token::Null)?;
+                        not_null = true;
+                    } else if self.peek() == &Token::Unique {
+                        self.advance();
+                        unique = true;
+                    } else if self.peek() == &Token::Default {
+                        self.advance();
+                        // DEFAULT 后面只能跟一个字面量：数字 / 字符串（NULL 当干没写）
+                        default = match self.advance() {
+                            Token::Number(n) => Some(LitValue::Number(n)),
+                            Token::Str(s) => Some(LitValue::Str(s)),
+                            Token::Null => None,   // `DEFAULT NULL` = 没写默认值
+                            tok => return Err(format!("expected literal after DEFAULT, got {:?}", tok)),
+                        };
+                    } else if self.peek() == &Token::Check {
+                        // 列级写法也是表级约束：约束本身可以引用别的列，挂在哪一列上只是语法糖
+                        checks.push(self.parse_check_clause()?);
+                    } else {
+                        break;
+                    }
                 }
-                tok => return Err(format!("expected type, got {:?}", tok)),
-            };
-            // 可选约束：PRIMARY KEY / NOT NULL / UNIQUE / DEFAULT <值>（都可以没有）
-            let mut primary_key = false;
-            let mut not_null = false;
-            let mut unique = false;
-            let mut default: Option<LitValue> = None;
-            loop {
-                if self.peek() == &Token::Primary {
-                    self.advance();
-                    self.expect(&Token::Key)?;
-                    primary_key = true;
-                } else if self.peek() == &Token::Not {
-                    self.advance();
-                    self.expect(&Token::Null)?;
-                    not_null = true;
-                } else if self.peek() == &Token::Unique {
-                    self.advance();
-                    unique = true;
-                } else if self.peek() == &Token::Default {
-                    self.advance();
-                    // DEFAULT 后面只能跟一个字面量：数字 / 字符串（NULL 当干没写）
-                    default = match self.advance() {
-                        Token::Number(n) => Some(LitValue::Number(n)),
-                        Token::Str(s) => Some(LitValue::Str(s)),
-                        Token::Null => None,   // `DEFAULT NULL` = 没写默认值
-                        tok => return Err(format!("expected literal after DEFAULT, got {:?}", tok)),
-                    };
-                } else {
-                    break;
-                }
+                columns.push(ColumnDef { name: col_name, data_type, primary_key, not_null, unique, default });
             }
-            columns.push(ColumnDef { name: col_name, data_type, primary_key, not_null, unique, default });
 
             if self.peek() != &Token::Comma { break; }
             self.advance();
         }
 
         self.expect(&Token::RParen)?;
-        Ok(Statement::CreateTable { name, columns })
+        Ok(Statement::CreateTable { name, columns, checks })
+    }
+
+    /// CHECK ( <表达式> )：消费 CHECK 关键字和括号，返回括号内的条件
+    fn parse_check_clause(&mut self) -> Result<Expr, String> {
+        self.expect(&Token::Check)?;
+        self.expect(&Token::LParen)?;
+        let cond = self.parse_expr_or()?;
+        self.expect(&Token::RParen)?;
+        if expr_contains_aggregate(&cond) {
+            return Err("aggregate functions are not allowed in CHECK".to_string());
+        }
+        Ok(cond)
     }
 
     /// DROP 家族：TABLE / VIEW / USER，只差第二个关键字
@@ -774,6 +795,21 @@ impl Parser {
         Ok(Statement::Login { name, password })
     }
 }
+/// 解析一段独立的表达式文本。
+///
+/// 用途：Catalog 里存的是 CHECK 条件的 SQL 文本，打开表时要还原成 AST。
+/// 要求整段文本**恰好**是一个表达式——多一个 token 都算错，
+/// 免得 "a >= 1 OR 1=1 后面还有垃圾" 被静默接受、截断成半条约束。
+pub fn parse_expression(sql: &str) -> Result<Expr, String> {
+    let tokens = crate::sql::lexer::Lexer::new(sql).tokenize()?;
+    let mut p = Parser::new(tokens);
+    let e = p.parse_expr_or()?;
+    if p.peek() != &Token::Eof {
+        return Err(format!("unexpected token after expression: {:?}", p.peek()));
+    }
+    Ok(e)
+}
+
 /// `Statement::Select` → 可重新解析的 SQL 文本。
 /// 这是 parse_select 的逆运算：输入是 AST，输出是等价的 SQL。
 /// 视图定义用它落库，所以必须**语义保真**，而不只是"看起来像"。
@@ -1086,8 +1122,9 @@ mod tests {
     #[test] fn test_create_table() {
         let s = parse_sql("CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(50))").unwrap();
         match s {
-            Statement::CreateTable { name, columns } => {
+            Statement::CreateTable { name, columns, checks } => {
                 assert_eq!(name, "users");
+                assert!(checks.is_empty());
                 assert_eq!(columns.len(), 2);
                 assert_eq!(columns[0].name, "id");
                 assert_eq!(columns[0].data_type, DataType::Int);

@@ -129,10 +129,11 @@ impl Database {
     // ==================== DDL ====================
 
     /// 创建新表
-    pub fn create_table(&mut self, name: &str, columns: Vec<Column>) -> std::io::Result<Table> {
+    pub fn create_table(&mut self, name: &str, columns: Vec<Column>, checks: Vec<crate::sql::ast::Expr>) -> std::io::Result<Table> {
         let table = self.catalog.create_table(
             name.to_string(),
             columns,
+            checks,
             &mut self.free_mgr,
         )?;
         self.sync_file_header()?;

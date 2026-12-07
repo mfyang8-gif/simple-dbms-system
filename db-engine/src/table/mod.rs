@@ -3,6 +3,8 @@ use crate::recovery::log_record::TxnId;
 use crate::recovery::lsn::Lsn;
 use crate::recovery::transaction::TransactionManager;
 use crate::row::{Row, RowBuilder, RowCursor};
+use crate::sql::ast::{expr_to_sql, Expr};
+use crate::sql::executor::{eval_expr, Tri, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -47,6 +49,12 @@ pub struct Column {
     pub primary_key: bool,
     pub unique: bool,
     pub foreign_key: Option<(String, String)>,
+    /// 【历史遗留】列级 CHECK 的原文。
+    ///
+    /// 从 CATALOG_VERSION 2 起，CHECK 统一挪到表级 `Table::checks`，
+    /// 这个字段只在读旧文件时出现——`TableMeta::deserialize` 会把读到的值
+    /// 提升成表级约束。新写入的表它恒为 `None`。
+    /// 序列化格式保留，是为了旧库还能被打开（每列多 1 字节标志）。
     pub check: Option<String>,
 }
 
@@ -74,7 +82,8 @@ impl Column {
     pub fn primary_key(mut self) -> Self { self.primary_key = true; self.nullable = false; self.unique = true; self }
     pub fn unique(mut self) -> Self { self.unique = true; self }
     pub fn references(mut self, table: &str, column: &str) -> Self { self.foreign_key = Some((table.to_string(), column.to_string())); self }
-    pub fn check(mut self, condition: &str) -> Self { self.check = Some(condition.to_string()); self }
+    // 注：原来的 `check()` builder 已删除。CHECK 现在是表级约束，
+    // 由 `Table::new` 直接接收 `Vec<Expr>`，不再挂在单列上。
 
     // ========== 序列化：列定义 → 字节流 ==========
     pub fn serialize(&self) -> Vec<u8> {
@@ -241,101 +250,70 @@ impl Column {
     }
 }
 
-// ... existing code ...
-// ==================== CHECK 约束解析与求值 ====================
+// ==================== CHECK 约束 ====================
+//
+// CHECK 是**表级**约束：一条条件可以同时引用多列，比如
+// `CHECK (start_date <= end_date)`。挂在单列上表达不了这种关系，
+// 所以统一存成 `Vec<CheckRule>`。
+//
+// 每条规则存两份表示：
+//   raw  —— 原始 SQL 文本，写回 Catalog 用
+//   expr —— 打开表时解析出的 AST，插入/更新时直接求值
+//
+// 为什么不存 AST 二进制：AST 每加一个变体，二进制格式就得跟着升一次版本；
+// 存文本只要 lexer/parser 能读回来就永远兼容。代价是打开表时多解析一次
+// （每张表一次，不在每行上）。
 
 #[derive(Debug, Clone)]
-struct CheckCondition {
-    column_name: String,
-    op: CheckOp,
-    value: String,
+pub struct CheckRule {
+    /// 原始条件文本（不含外层 CHECK 和括号）
+    pub raw: String,
+    /// 打开表时解析一次；插入/更新时直接复用，不重复解析
+    pub expr: Expr,
 }
 
-#[derive(Debug, Clone)]
-enum CheckOp {
-    Eq, Neq, Lt, Le, Gt, Ge, In(Vec<String>),
-}
-
-impl CheckCondition {
-    fn parse(condition: &str) -> std::io::Result<Self> {
-        let cond = condition.trim();
-        if let Some(pos) = cond.find(" IN ") {
-            let col_name = cond[..pos].trim().to_string();
-            let values_str = cond[pos + 4..].trim();
-            let inner = &values_str[1..values_str.len() - 1];
-            let values: Vec<String> = inner.split(',').map(|v| v.trim().trim_matches('\'').to_string()).collect();
-            Ok(Self { column_name: col_name, op: CheckOp::In(values), value: String::new() })
-        } else if let Some(pos) = cond.find("!=") {
-            Ok(Self { column_name: cond[..pos].trim().to_string(), op: CheckOp::Neq, value: cond[pos + 2..].trim().trim_matches('\'').to_string() })
-        } else if let Some(pos) = cond.find("<=") {
-            Ok(Self { column_name: cond[..pos].trim().to_string(), op: CheckOp::Le, value: cond[pos + 2..].trim().trim_matches('\'').to_string() })
-        } else if let Some(pos) = cond.find(">=") {
-            Ok(Self { column_name: cond[..pos].trim().to_string(), op: CheckOp::Ge, value: cond[pos + 2..].trim().trim_matches('\'').to_string() })
-        } else if let Some(pos) = cond.find('<') {
-            Ok(Self { column_name: cond[..pos].trim().to_string(), op: CheckOp::Lt, value: cond[pos + 1..].trim().trim_matches('\'').to_string() })
-        } else if let Some(pos) = cond.find('>') {
-            Ok(Self { column_name: cond[..pos].trim().to_string(), op: CheckOp::Gt, value: cond[pos + 1..].trim().trim_matches('\'').to_string() })
-        } else if let Some(pos) = cond.find('=') {
-            Ok(Self { column_name: cond[..pos].trim().to_string(), op: CheckOp::Eq, value: cond[pos + 1..].trim().trim_matches('\'').to_string() })
-        } else {
-            Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("Cannot parse CHECK: {}", cond)))
-        }
+impl CheckRule {
+    /// 从 AST 建规则，同时算出文本形态（CREATE TABLE 走这条）
+    pub fn from_expr(expr: Expr) -> Self {
+        let raw = expr_to_sql(&expr);
+        Self { raw, expr }
     }
 
-    fn evaluate(&self, row: &Row, columns: &[Column]) -> std::io::Result<bool> {
-        let col_idx = match columns.iter().position(|c| c.name == self.column_name) {
-            Some(i) => i,
-            None => return Ok(true),
-        };
-        let actual_value = match extract_single_column_value(row, columns, col_idx)? {
-            Some(v) => v,
-            // NULL 列：三值逻辑下 CHECK 的结果是 unknown，SQL 标准把 unknown 当作通过
-            // （只有明确判为 false 才拒）
-            None => return Ok(true),
-        };
-        let is_int = columns[col_idx].col_type.is_int();
-
-        match &self.op {
-            CheckOp::Eq => Ok(actual_value == self.value),
-            CheckOp::Neq => Ok(actual_value != self.value),
-            CheckOp::Lt => compare_values(&actual_value, &self.value, is_int, |a, b| a < b),
-            CheckOp::Le => compare_values(&actual_value, &self.value, is_int, |a, b| a <= b),
-            CheckOp::Gt => compare_values(&actual_value, &self.value, is_int, |a, b| a > b),
-            CheckOp::Ge => compare_values(&actual_value, &self.value, is_int, |a, b| a >= b),
-            CheckOp::In(values) => Ok(values.contains(&actual_value)),
-        }
+    /// 从文本建规则（读目录、ALTER 走这条）；语法错在打开表阶段就暴露
+    pub fn parse(raw: &str) -> std::io::Result<Self> {
+        let expr = crate::sql::parser::parse_expression(raw).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid CHECK '{}': {}", raw, e),
+            )
+        })?;
+        Ok(Self { raw: raw.to_string(), expr })
     }
 }
 
-fn extract_single_column_value(row: &Row, columns: &[Column], col_idx: usize) -> std::io::Result<Option<String>> {
+/// 把一行按 schema 解成 `Vec<Value>`，供 CHECK 求值使用。
+///
+/// 和 `RowCursor` 的区别：这里只做"整行摊平"，不做任何类型转换；
+/// NULL 保留成 `Value::Null`（不是跳过），因为 CHECK 的 NULL 语义要靠它区分
+/// "unknown 放过"和"false 拒绝"。
+fn row_values(row: &Row, columns: &[Column]) -> std::io::Result<Vec<Value>> {
     let mut cursor = row.cursor_with_cols(columns.len())?;
-    for i in 0..columns.len() {
-        match &columns[i].col_type {
-            ColumnType::Int => {
-                let v = cursor.get_int_opt()?;
-                if i == col_idx { return Ok(v.map(|n| n.to_string())); }
-            }
-            ColumnType::Varchar(_) => {
-                let s = cursor.get_varchar_opt()?;
-                if i == col_idx { return Ok(s.map(|x| x.to_string())); }
-            }
-        }
+    let mut out = Vec::with_capacity(columns.len());
+    for col in columns {
+        out.push(match &col.col_type {
+            ColumnType::Int => match cursor.get_int_opt()? {
+                Some(n) => Value::Int(n as i64),
+                None => Value::Null,
+            },
+            ColumnType::Varchar(_) => match cursor.get_varchar_opt()? {
+                Some(s) => Value::Str(s.to_string()),
+                None => Value::Null,
+            },
+        });
     }
-    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Column index out of range"))
+    Ok(out)
 }
 
-fn compare_values<F>(actual: &str, expected: &str, is_int: bool, cmp: F) -> std::io::Result<bool>
-where F: FnOnce(i64, i64) -> bool,
-{
-    if is_int {
-        let a: i64 = actual.parse().unwrap_or(0);
-        let b: i64 = expected.parse().unwrap_or(0);
-        Ok(cmp(a, b))
-    } else {
-        Ok(cmp_str(actual, expected, &cmp))
-    }
-}
-fn cmp_str<F>(a: &str, b: &str, _: &F) -> bool where F: FnOnce(i64, i64) -> bool { a == b }
 
 // ==================== Schema 绑定的 RowBuilder ====================
 
@@ -420,12 +398,12 @@ pub struct Table {
     data_pages: Vec<PageId>,
     /// AUTO_INCREMENT 的下一个分配值 (列名 -> next_id)
     auto_increment_next: HashMap<String, u32>,
-    /// 建表时一次性解析，列名 → 解析后的条件列表
-    check_cache: HashMap<String, Vec<CheckCondition>>,
+    /// 表级 CHECK 约束；空 = 没有约束
+    checks: Vec<CheckRule>,
 }
 
 impl Table {
-    pub fn new(name: String, columns: Vec<Column>, first_data_page: PageId, buffer_pool: Arc<BufferPool>) -> std::io::Result<Self> {
+    pub fn new(name: String, columns: Vec<Column>, first_data_page: PageId, buffer_pool: Arc<BufferPool>, checks: Vec<Expr>) -> std::io::Result<Self> {
         let page_ref = buffer_pool.fetch_page(first_data_page)?;
         {
             let mut page = page_ref.write().unwrap();
@@ -433,35 +411,33 @@ impl Table {
         }
 
         let mut auto_increment_next = HashMap::new();
-        let mut check_cache = HashMap::new();
         for col in &columns {
             if col.auto_increment {
                 auto_increment_next.insert(col.name.clone(), 1);
-            }
-            if let Some(ref condition) = col.check {
-                let parsed = CheckCondition::parse(condition)?;
-                check_cache.insert(col.name.clone(), vec![parsed]);
             }
         }
 
         Ok(Self {
             name, columns, first_data_page, page_count: 1, record_count: 0,
             buffer_pool, data_pages: vec![first_data_page],
-            auto_increment_next, check_cache,
+            auto_increment_next,
+            checks: checks.into_iter().map(CheckRule::from_expr).collect(),
         })
     }
 
     pub fn from_meta(meta: &crate::catalog::TableMeta, buffer_pool: Arc<BufferPool>) -> std::io::Result<Self> {
         let mut auto_increment_next = HashMap::new();
-        let mut check_cache = HashMap::new();
         for col in &meta.columns {
             if col.auto_increment {
                 auto_increment_next.insert(col.name.clone(), meta.record_count + 1);
             }
-            if let Some(ref condition) = col.check {
-                let parsed = CheckCondition::parse(condition)?;
-                check_cache.insert(col.name.clone(), vec![parsed]);
-            }
+        }
+
+        // 解析失败直接返回错误：一条坏 CHECK 会让整张表打不开，
+        // 这比"悄悄忽略约束、以为数据合规"要安全。
+        let mut checks = Vec::with_capacity(meta.checks.len());
+        for raw in &meta.checks {
+            checks.push(CheckRule::parse(raw)?);
         }
 
         Ok(Self {
@@ -473,32 +449,41 @@ impl Table {
             buffer_pool,
             data_pages: meta.data_pages.clone(),
             auto_increment_next,
-            check_cache,
+            checks,
         })
     }
 
-    pub fn alter_check_constraint(&mut self, column_name: &str, new_condition: Option<&str>) -> std::io::Result<()> {
-        let col = self.columns.iter_mut()
-            .find(|c| c.name == column_name)
-            .ok_or_else(|| std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Column '{}' not found", column_name),
-            ))?;
+    /// 表级 CHECK 约束的只读视图（Catalog 写回时把 raw 存进 TableMeta）
+    pub fn checks(&self) -> &[CheckRule] { &self.checks }
 
-        match new_condition {
-            Some(condition) => {
-                let parsed = CheckCondition::parse(condition)?;
-                col.check = Some(condition.to_string());
-                self.check_cache.insert(column_name.to_string(), vec![parsed]);
-            }
-            None => {
-                col.check = None;
-                self.check_cache.remove(column_name);
+    /// 用一组列值校验所有 CHECK 约束。
+    ///
+    /// 三值逻辑：只有**明确为 false** 才拒绝；true 通过，unknown（涉及 NULL）也通过。
+    /// 这是 SQL 标准行为——`CHECK (age >= 18)` 碰到 age 是 NULL 时，
+    /// 比较结果是 unknown，约束不成立也不违反，行照样能插。
+    pub(crate) fn check_constraints(&self, vals: &[Value]) -> std::io::Result<()> {
+        if self.checks.is_empty() {
+            return Ok(());
+        }
+        let col_names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
+        for rule in &self.checks {
+            let tri = eval_expr(&rule.expr, &col_names, vals)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                    format!("CHECK evaluation failed: {}", e)))?;
+            if tri == Tri::False {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("CHECK constraint violated: {}", rule.raw),
+                ));
             }
         }
-
         Ok(())
     }
+
+    // 注：`alter_check_constraint` 已删除。
+    // CHECK 改成表级约束后，按列名替换单条条件这件事本身就不成立了
+    // （一条条件可能跨多列）。要加/删约束应走 `ALTER TABLE ... ADD CHECK`，
+    // 目前未实现，见 README 的约束边界。
 
     pub fn alter_default(&mut self, column_name: &str, new_default: Option<DefaultVal>) -> std::io::Result<()> {
         let col = self.columns.iter_mut()
@@ -540,15 +525,38 @@ impl Table {
             ))?;
         col.name = new_name.to_string();
 
-        if let Some(conditions) = self.check_cache.remove(old_name) {
-            self.check_cache.insert(new_name.to_string(), conditions);
-        }
+        // 改列名不影响 CHECK：条件里存的是列名字符串，这里不同步改就会在求值时
+        // 报 "column not found"。做法是把每条规则里引用旧名的 Column 换掉。
+        self.rename_in_checks(old_name, new_name);
 
         if let Some(next_id) = self.auto_increment_next.remove(old_name) {
             self.auto_increment_next.insert(new_name.to_string(), next_id);
         }
 
         Ok(())
+    }
+
+    /// 把 CHECK 表达式里引用 `old` 的裸列名换成 `new`，并重算文本形态。
+    fn rename_in_checks(&mut self, old: &str, new: &str) {
+        fn walk(e: &mut Expr, old: &str, new: &str) {
+            match e {
+                Expr::Column(name) => {
+                    if name == old { *name = new.to_string(); }
+                }
+                Expr::QualifiedColumn { col, .. } => {
+                    if col == old { *col = new.to_string(); }
+                }
+                Expr::BinOp { left, right, .. } => { walk(left, old, new); walk(right, old, new); }
+                Expr::And(a, b) | Expr::Or(a, b) => { walk(a, old, new); walk(b, old, new); }
+                Expr::Not(a) => walk(a, old, new),
+                Expr::Like { expr, .. } | Expr::IsNull { expr, .. } => walk(expr, old, new),
+                Expr::Literal(_) | Expr::Aggregate { .. } => {}
+            }
+        }
+        for rule in &mut self.checks {
+            walk(&mut rule.expr, old, new);
+            rule.raw = expr_to_sql(&rule.expr);
+        }
     }
 
     pub fn add_column(&mut self, column: Column) -> std::io::Result<()> {
@@ -559,10 +567,6 @@ impl Table {
             ));
         }
 
-        if let Some(ref condition) = column.check {
-            let parsed = CheckCondition::parse(condition)?;
-            self.check_cache.insert(column.name.clone(), vec![parsed]);
-        }
         if column.auto_increment {
             self.auto_increment_next.insert(column.name.clone(), 1);
         }
@@ -587,7 +591,6 @@ impl Table {
         }
 
         self.columns.remove(pos);
-        self.check_cache.remove(column_name);
         self.auto_increment_next.remove(column_name);
         Ok(())
     }
@@ -600,7 +603,9 @@ impl Table {
     pub fn insert_row(&mut self, row: Row, free_mgr: &mut FreePageManager, catalog: &mut crate::catalog::Catalog, txn_mgr: &Arc<Mutex<TransactionManager>>, txn: Option<TxnId>) -> std::io::Result<RowId> {
         let filled_row = self.fill_auto_increment(row)?;
         self.check_unique_constraints(&filled_row)?;
-        self.evaluate_check_constraints(&filled_row)?;
+        // CHECK 放在自增填充之后：约束可能引用自增列，那时它才拿到真正的号
+        let vals = row_values(&filled_row, &self.columns)?;
+        self.check_constraints(&vals)?;
         let record = filled_row.to_record()?;
 
         self.insert_raw(&record, free_mgr, catalog, txn_mgr, txn)
@@ -651,24 +656,6 @@ impl Table {
         }
 
         Ok(builder.build())
-    }
-
-    fn evaluate_check_constraints(&self, row: &Row) -> std::io::Result<()> {
-        for (col_name, conditions) in &self.check_cache {
-            for condition in conditions {
-                if !condition.evaluate(row, &self.columns)? {
-                    let raw = self.columns.iter()
-                        .find(|c| &c.name == col_name)
-                        .and_then(|c| c.check.as_deref())
-                        .unwrap_or("unknown");
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("CHECK constraint violated for column '{}': {}", col_name, raw),
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// 唯一列冲突判定。

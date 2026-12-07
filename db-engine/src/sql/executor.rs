@@ -58,7 +58,7 @@ fn ast_col_to_column(def: ColumnDef) -> Column {
     c
 }
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Int(i64),
     Str(String),
     /// SQL 的“没值”：与空字符串、与 0 都不是一个东西
@@ -88,7 +88,7 @@ impl Value {
 /// 三值逻辑：SQL 里 `NULL = 1` 不是 false 而是 unknown，
 /// 必须三值才算得对：`NULL OR TRUE` = TRUE，`NULL AND FALSE` = FALSE。
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Tri {
+pub(crate) enum Tri {
     True,
     False,
     Unknown,
@@ -147,7 +147,7 @@ fn decode_row(table: &Table, record: &Record) -> Result<Vec<Value>, String> {
     }
     Ok(vals)
 }
-fn execute_create_table(name: String, columns: Vec<ColumnDef>, db: &mut Database) -> Result<ResultSet, String> {
+fn execute_create_table(name: String, columns: Vec<ColumnDef>, checks: Vec<Expr>, db: &mut Database) -> Result<ResultSet, String> {
     // 0. 表名和视图名共用一个命名空间。
     //    Catalog 只记表，__minidb_views 只记视图，两边互不知情；
     //    建视图那侧已经查了表名（见 execute_create_view），建表这侧必须对称地查一次，
@@ -159,11 +159,45 @@ fn execute_create_table(name: String, columns: Vec<ColumnDef>, db: &mut Database
     }
     // 1. 把每个 ColumnDef 转成 Column
     let real_cols: Vec<Column> = columns.into_iter().map(ast_col_to_column).collect();
+    // 1.5 CHECK 引用的列必须存在。
+    //     不在建表时查的话，要等到第一次插入才炸一个 "column 'x' not found"，
+    //     而那时用户早就以为表建好了。这里提前拦，错误信息还能指出是哪一列。
+    for cond in &checks {
+        let mut refs: Vec<String> = Vec::new();
+        collect_check_columns(cond, &mut refs);
+        for col in refs {
+            if !real_cols.iter().any(|c| c.name == col) {
+                return Err(format!("CHECK references unknown column '{}'", col));
+            }
+        }
+    }
     // 2. 调 db.create_table
-    db.create_table(&name, real_cols)
+    db.create_table(&name, real_cols, checks)
         .map_err(|e| format!("create_table failed: {}", e))?;
     // 3. 返回 OK
     Ok(ResultSet::Ok)
+}
+
+/// 收集 CHECK 表达式里引用到的列名（裸列名和 `表.列` 都收列名部分）。
+///
+/// `表.列` 在 CREATE TABLE 语境下本来就没意义——表刚建，还没法自引用；
+/// 但既然写得出来，这里就按列名校验，避免漏检。
+fn collect_check_columns(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Column(name) => out.push(name.clone()),
+        Expr::QualifiedColumn { col, .. } => out.push(col.clone()),
+        Expr::Literal(_) | Expr::Aggregate { .. } => {}
+        Expr::BinOp { left, right, .. } => {
+            collect_check_columns(left, out);
+            collect_check_columns(right, out);
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            collect_check_columns(a, out);
+            collect_check_columns(b, out);
+        }
+        Expr::Not(a) => collect_check_columns(a, out),
+        Expr::Like { expr, .. } | Expr::IsNull { expr, .. } => collect_check_columns(expr, out),
+    }
 }
 
 impl Session {
@@ -195,11 +229,12 @@ fn hash_password(plain: &str) -> String {
 /// 只建账号表（建在「账号库」上）
 fn ensure_users_table(db: &mut Database) -> Result<(), String> {
     if db.get_table_meta(USERS_TABLE).is_none() {
+        // 系统表不加 CHECK：它们的写入方是本模块自己的几处固定代码，没有用户输入
         db.create_table(USERS_TABLE, vec![
             Column::varchar("username", 64).primary_key(),
             Column::varchar("pwd_hash", 64).not_null(),
             Column::int("is_admin").not_null(),
-        ]).map_err(|e| format!("create {}: {}", USERS_TABLE, e))?;
+        ], Vec::new()).map_err(|e| format!("create {}: {}", USERS_TABLE, e))?;
     }
     Ok(())
 }
@@ -212,7 +247,7 @@ fn ensure_privs_table(db: &mut Database) -> Result<(), String> {
             Column::varchar("username", 64).not_null(),
             Column::varchar("table_name", 64).not_null(),
             Column::varchar("priv_name", 8).not_null(),
-        ]).map_err(|e| format!("create {}: {}", PRIVS_TABLE, e))?;
+        ], Vec::new()).map_err(|e| format!("create {}: {}", PRIVS_TABLE, e))?;
     }
     Ok(())
 }
@@ -224,7 +259,7 @@ fn ensure_views_table(db: &mut Database) -> Result<(), String> {
             Column::varchar("definition", 512).not_null(),
             Column::varchar("base_tables", 200).not_null(),
             Column::varchar("columns", 400).not_null(),
-        ]).map_err(|e| format!("create {}: {}", VIEWS_TABLE, e))?;
+        ], Vec::new()).map_err(|e| format!("create {}: {}", VIEWS_TABLE, e))?;
     }
     Ok(())
 }
@@ -609,9 +644,9 @@ fn execute_create_database(name: String, db: &Database) -> Result<ResultSet, Str
     }
 
     // ④ 建库 = 初始化一个新文件。open_at 内部会 init_new 并 flush 系统页
-    let mut new_db = Database::open_at(&db_file, &log_file)
+    let mut new_db = Database::open_at(&db_file, &log_file)  //打开，是新的就建
         .map_err(|e| format!("create database '{}': {}", name, e))?;
-    new_db.shutdown()
+    new_db.shutdown()//
         .map_err(|e| format!("close new database '{}': {}", name, e))?;
 
     Ok(ResultSet::Ok)
@@ -837,6 +872,7 @@ fn expand_views(stmt: Statement, db: &Database) -> Result<(Statement, Option<Str
         | Statement::Delete { table, .. } => Some(table.clone()),
         _ => None,
     };
+    //
     if let Some(t) = write_target {
         if load_view(db, &t)?.is_some() {
             return Err(format!("view '{}' is read-only", t));
@@ -963,8 +999,8 @@ pub fn execute(
     // 这里把 &mut 降级成 & 送进 authorize：两个不可变借用可以共存
     authorize(&stmt, db, accounts.as_deref(), session, view_target.as_deref())?;
     match stmt {
-        Statement::CreateTable { name, columns } => {
-            execute_create_table(name, columns, db)
+        Statement::CreateTable { name, columns, checks } => {
+            execute_create_table(name, columns, checks, db)
         }
         Statement::DropTable { name } => execute_drop_table(name, db),
         Statement::Insert { table, columns, rows } => execute_insert(table, columns, rows, db, session),
@@ -1348,7 +1384,7 @@ fn execute_drop_view(name: String, db: &mut Database, session: &mut Session) -> 
     drop(views);
     if db.get_table_meta(PRIVS_TABLE).is_some() {
         let mut privs_tbl = db.open_table(PRIVS_TABLE).map_err(|e| e.to_string())?;
-        let mut stale: Vec<RowId> = Vec::new();
+        let mut stale: Vec<RowId> = Vec::new(); // 待删除的行号
         for (prid, rec) in privs_tbl.scan_all().map_err(|e| e.to_string())? {
             let vals = decode_row(&privs_tbl, &rec)?;
             if let Some(Value::Str(t)) = vals.get(2) {
@@ -1427,7 +1463,7 @@ fn execute_insert(
     // 5. 落库：单行沿用自动提交；多行套一个隐式事务，
     //    保证「要么全进去，要么一行都不留」——否则第 2 行主键冲突时第 1 行已经提交了
     let count = built.len();
-    let mut implicit_txn = None;
+    let mut implicit_txn = None; // 隐式事务 ID
     let txn = match session.txn_id {
         Some(id) => Some(id),
         None if count > 1 => {
@@ -1525,7 +1561,7 @@ fn order_key_name(e: &Expr) -> Result<String, String> {
             "ORDER BY only supports a column or an aggregate function, got {:?}", other)),
     }
 }
-/// 评估标量表达式（列名查表 → 下标 → 从当前行取值）
+/// 取值-为了比较大小
 fn eval_scalar(e: &Expr, col_names: &[String], vals: &[Value]) -> Result<Value, String> {
     match e {
         // 裸列名：单表时唯一；JOIN 里同名列会在这里报 ambiguous
@@ -1613,8 +1649,8 @@ fn like_match(text: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
-/// 评估整个过滤表达式 → Tri（递归下降——和 Parser 的树一一对应）
-fn eval_expr(expr: &Expr, col_names: &[String], vals: &[Value]) -> Result<Tri, String> {
+///
+pub(crate) fn eval_expr(expr: &Expr, col_names: &[String], vals: &[Value]) -> Result<Tri, String> {
     match expr {
         Expr::BinOp { left, op, right } => {
             let l = eval_scalar(left, col_names, vals)?;
@@ -1677,8 +1713,7 @@ fn eval_join_cond(join: &JoinClause, col_names: &[String], vals: &[Value]) -> Re
     Ok(l == r)
 }
 
-/// 递归拼接：depth = “正在接第几张表”（tables[0] 是主表）。
-/// 接第 depth 张表时，用 joins[depth-1] 剪枝；接完所有表就把当前组合收进 out。
+//把各表on连接的拼成一行
 fn join_dfs(
     rows_by_table: &[Vec<Vec<Value>>],
     joins: &[JoinClause],
@@ -1743,6 +1778,7 @@ impl AggState {
         }
     }
 
+    // 计算聚合结果
     fn finish(&self, func: &AggFunc) -> Result<Value, String> {
         match func {
             // COUNT(col)：只数非 NULL
@@ -2289,6 +2325,11 @@ fn execute_update(
         rows.push((*row_id, row));
     }
     check_update_unique_keys(&table, &plan)?;
+    // CHECK 和唯一键一样，必须在落盘前把**整批**行判完再动手：
+    // 边写边查的话，第 N 行违规时前 N-1 行已经改掉了，表里留下半新半旧的数据。
+    for (_, new_vals) in &plan {
+        table.check_constraints(new_vals).map_err(|e| e.to_string())?;
+    }
 
     // ④ 落盘：优先原地覆盖；只有记录变长放不下时才退化成「删旧 + 插新」
     let count = rows.len();

@@ -16,6 +16,8 @@ pub enum Token {
     Int, Varchar, Primary, Key, Null, As, Distinct,
     // 列约束关键字
     Unique, Default,
+    // 表级 / 列级 CHECK 约束
+    Check,
     // 聚合函数
     Sum, Count, Avg, Min, Max,
     // 访问控制（DCL）

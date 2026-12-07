@@ -3,7 +3,7 @@
 pub mod token;
 pub mod lexer;
 pub mod ast;
-mod parser;
+pub(crate) mod parser;
 pub mod executor;
 
 use crate::database::Database;
