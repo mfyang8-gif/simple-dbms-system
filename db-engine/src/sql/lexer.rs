@@ -1,19 +1,17 @@
-// src/sql/lexer.rs
-
 use crate::sql::token::Token;
 
-/// 词法分析器：把 SQL 字符串切成 Token 序列
 pub struct Lexer {
-    input: Vec<char>,   // 把 &str 转成 char 数组，方便按位置扫描
-    pos: usize,         // 当前扫描位置
+    input: Vec<char>,
+    pos: usize,
 }
 
 impl Lexer {
+    /// 按字符建词法器
     pub fn new(input: &str) -> Self {
         Self { input: input.chars().collect(), pos: 0 }
     }
 
-    /// 主入口：把整个输入切完，返回 Token 列表（末尾自动追加 Eof）
+    /// 切成记号序列
     pub fn tokenize(mut self) -> Result<Vec<Token>, String> {
         let mut tokens = Vec::new();
         loop {
@@ -27,28 +25,29 @@ impl Lexer {
         }
     }
 
+    /// 跳过空白字符
     fn skip_whitespace(&mut self) {
         while self.pos < self.input.len() && self.input[self.pos].is_whitespace() {
             self.pos += 1;
         }
     }
 
-    /// 查看当前字符，不移动位置
+    /// 看当前字符不移动
     fn peek(&self) -> Option<char> {
         self.input.get(self.pos).copied()
     }
 
-    /// 获取当前字符并移动到下一个字符
+    /// 取当前字符并前移
     fn advance(&mut self) -> char {
         let c = self.input[self.pos];
         self.pos += 1;
         c
     }
 
+    /// 切出下一个记号
     fn next_token(&mut self) -> Result<Token, String> {
         let c = self.peek().unwrap();
         match c {
-            // ===== 样板 1：单字符符号（直接返回） =====
             '(' => { self.advance(); Ok(Token::LParen) }
             ')' => { self.advance(); Ok(Token::RParen) }
             ',' => { self.advance(); Ok(Token::Comma) }
@@ -56,7 +55,6 @@ impl Lexer {
             '*' => { self.advance(); Ok(Token::Star) }
             '.' => { self.advance(); Ok(Token::Dot) }
 
-            // ===== 样板 2：双字符符号（需要 peek 下一个） =====
             '=' => { self.advance(); Ok(Token::Eq) }
             '!' => {
                 self.advance();
@@ -74,13 +72,6 @@ impl Lexer {
                 else { Ok(Token::Gt) }
             }
 
-
-
-            // ① 标识符 / 关键字：字母或下划线开头，后跟字母/数字/下划线
-            //    读完整段 → 查关键字表 → 是关键字返回对应变体，否则返回 Ident(s)
-            //    提示：用 self.advance() 逐字符读，循环条件 c.is_alphanumeric() || c == '_'
-            //    关键字表：一个 match 把 "SELECT"→Token::Select 等映射好
-            //    注意：SQL 关键字不区分大小写 → 读出来后 to_uppercase() 再 match
             c if c.is_alphabetic() || c == '_' => {
                 let mut s = String::new();
                 while let Some(ch) = self.peek() {
@@ -131,8 +122,6 @@ impl Lexer {
                     "CHECK" => Ok(Token::Check),
                     "AS" => Ok(Token::As),
                     "DISTINCT" => Ok(Token::Distinct),
-                    // 聚合函数名也收进关键字表：
-                    // 否则 "SUM" 会先被 lexer 当成 Ident，parser 得回头做字符串比较
                     "SUM" => Ok(Token::Sum),
                     "COUNT" => Ok(Token::Count),
                     "AVG" => Ok(Token::Avg),
@@ -160,7 +149,6 @@ impl Lexer {
 
             }
 
-            // ② 数字：以数字开头，连续读数字位，parse 成 i64 → Token::Number
             c if c.is_ascii_digit() => {
                 let mut s = String::new();
                 while let Some(ch) = self.peek() {
@@ -173,23 +161,19 @@ impl Lexer {
                 }
                 s.parse::<i64>().map(Token::Number).map_err(|e| e.to_string())
             }
-            // ③ 字符串字面量：以 ' 或 " 开头，读到匹配的结束引号为止，
-            //    中间内容（不含引号）→ Token::Str(s)
-            //    处理转义：'' 表示一个单引号（SQL 标准），类似 "" 表示双引号
             '\'' | '"' => {
-                let quote = self.advance();  // 记住是哪种引号
+                let quote = self.advance();
                 let mut s = String::new();
                 loop {
                     match self.peek() {
                         None => return Err("unterminated string literal".to_string()),
                         Some(ch) if ch == quote => {
                             self.advance();
-                            // 连续两个引号 = 转义，加入一个字面引号
                             if self.peek() == Some(quote) {
                                 s.push(quote);
                                 self.advance();
                             } else {
-                                break;  // 真正的字符串结束
+                                break;
                             }
                         }
                         Some(ch) => {
@@ -205,20 +189,18 @@ impl Lexer {
         }
     }
 
-
 }
-
-
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 测试辅助，切成记号
     fn tokens(sql: &str) -> Vec<Token> {
         Lexer::new(sql).tokenize().unwrap()
     }
 
+    /// 测试最简单的查询
     #[test]
     fn test_simple_select() {
         assert_eq!(
@@ -227,6 +209,7 @@ mod tests {
         );
     }
 
+    /// 测试比较条件
     #[test]
     fn test_where_condition() {
         assert_eq!(
@@ -235,15 +218,16 @@ mod tests {
         );
     }
 
+    /// 测试关键字不分大小写
     #[test]
     fn test_keywords_case_insensitive() {
-        // 小写关键字也能识别
         assert_eq!(
             tokens("select from where"),
             vec![Token::Select, Token::From, Token::Where, Token::Eof]
         );
     }
 
+    /// 测试单引号字符串
     #[test]
     fn test_string_literal_single_quote() {
         assert_eq!(
@@ -252,15 +236,16 @@ mod tests {
         );
     }
 
+    /// 测试双写引号转义
     #[test]
     fn test_string_literal_escaped_quote() {
-        // 'it''s ok' → Str("it's ok")
         assert_eq!(
             tokens("'it''s ok'"),
             vec![Token::Str("it's ok".into()), Token::Eof]
         );
     }
 
+    /// 测试插入语句
     #[test]
     fn test_insert_values() {
         assert_eq!(
@@ -273,6 +258,7 @@ mod tests {
         );
     }
 
+    /// 测试 AND 与 LIKE
     #[test]
     fn test_multi_condition_and_or() {
         assert_eq!(
@@ -286,30 +272,30 @@ mod tests {
         );
     }
 
+    /// 测试 SHOW TABLES
     #[test]
     fn test_show_keyword() {
-        // SHOW TABLES 是两条独立关键字，不能退化成 Ident
         assert_eq!(
             tokens("SHOW TABLES"),
             vec![Token::Show, Token::Tables, Token::Eof]
         );
-        // 表名恰好在别的语句里叫 tables 也不会被误伤：这里只验证识别方向
         assert_eq!(
             tokens("show tables"),
             vec![Token::Show, Token::Tables, Token::Eof]
         );
     }
 
+    /// 测试 DESCRIBE 不被截断
     #[test]
     fn test_describe_keyword() {
         assert_eq!(
             tokens("DESCRIBE t"),
             vec![Token::Describe, Token::Ident("t".into()), Token::Eof]
         );
-        // DESC 必须仍然是排序方向：DESCRIBE 不能被前缀吃成 DESC + RIBE
         assert_eq!(tokens("DESC"), vec![Token::Desc, Token::Eof]);
     }
 
+    /// 测试 TRUNCATE
     #[test]
     fn test_truncate_keyword() {
         assert_eq!(
@@ -318,6 +304,7 @@ mod tests {
         );
     }
 
+    /// 测试 ALTER
     #[test]
     fn test_alter_keyword() {
         assert_eq!(
@@ -330,6 +317,7 @@ mod tests {
         );
     }
 
+    /// 测试 IS NULL
     #[test]
     fn test_is_null_keywords() {
         assert_eq!(
@@ -344,6 +332,7 @@ mod tests {
         );
     }
 
+    /// 测试三个比较符
     #[test]
     fn test_comparison_operators() {
         assert_eq!(
@@ -358,6 +347,7 @@ mod tests {
             ]
         );
     }
+    /// 测试聚合函数名
     #[test]
     fn test_agg_function_keywords() {
         assert_eq!(
@@ -368,11 +358,12 @@ mod tests {
             ]
         );
     }
+    /// 测试 HAVING
     #[test]
     fn test_having_is_keyword() {
         assert_eq!(tokens("HAVING"), vec![Token::Having, Token::Eof]);
     }
-    // ... existing code ...
+    /// 测试建视图
     #[test]
     fn test_view_keyword() {
         assert_eq!(

@@ -1,12 +1,6 @@
-// src/storage/file_header.rs
-
 use crate::config::{FILE_HEADER_SIZE, PAGE_SIZE};
 
-/// 文件格式魔数：v2 起行内新增 null bitmap（支持 NULL），与 v1 的 db.db 不兼容。
-/// 故意改魔数而不是加兼容分支——让老文件在 open 时就报错，而不是读数据时静默读出错值。
-/// 0x4442_4D54 = "DBMT"
 pub const FILE_HEADER_MAGIC: u32 = 0x4442_4D54;
-/// 行格式版本：1 = 无 NULL 支持；2 = 行首带 null bitmap
 pub const FILE_HEADER_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
@@ -23,6 +17,7 @@ pub struct FileHeader {
 }
 
 impl FileHeader {
+    /// 新建默认文件头
     pub fn new() -> Self {
         let max_pages = 1024;
         let bitmap_size = (max_pages + 7) / 8;
@@ -40,6 +35,7 @@ impl FileHeader {
         }
     }
 
+    /// 序列化成定长字节
     pub fn serialize(&self) -> [u8; FILE_HEADER_SIZE] {
         let mut buf = [0u8; FILE_HEADER_SIZE];
         buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
@@ -54,6 +50,7 @@ impl FileHeader {
         buf
     }
 
+    /// 从字节还原文件头
     pub fn deserialize(buf: &[u8]) -> std::io::Result<Self> {
         if buf.len() < FILE_HEADER_SIZE {
             return Err(std::io::Error::new(
@@ -86,11 +83,13 @@ impl FileHeader {
         })
     }
 
+    /// 写入第 0 页开头
     pub fn write_to_page(&self, page: &mut crate::storage::page::Page) {
         let buf = self.serialize();
         page.write_data(0, &buf);
     }
 
+    /// 从第 0 页读回
     pub fn read_from_page(page: &crate::storage::page::Page) -> std::io::Result<Self> {
         let buf = page.read_data(0, FILE_HEADER_SIZE);
         Self::deserialize(buf)
@@ -98,12 +97,14 @@ impl FileHeader {
 }
 
 impl Default for FileHeader {
+    /// 默认值等同 new
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl std::fmt::Display for FileHeader {
+    /// 格式化成一行摘要
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -118,6 +119,7 @@ mod tests {
     use super::*;
     use crate::storage::page::Page;
 
+    /// 测试序列化往返
     #[test]
     fn test_serialize_deserialize_roundtrip() {
         let header = FileHeader::new();
@@ -127,6 +129,7 @@ mod tests {
         assert_eq!(restored.page_count, header.page_count);
     }
 
+    /// 测试写入页再读回
     #[test]
     fn test_write_to_and_read_from_page() {
         let mut page = Page::new(0);

@@ -1,24 +1,3 @@
-// src/storage/page_ops.rs
-//
-// 【模块职责】
-// Slotted Page 的页级 CRUD：在单个数据页内插入、读取、删除、扫描记录。
-//
-// 【WAL 集成（Slice B）】
-// 凡是对页内字节的修改，都必须"先写一条等长物理 Update 日志 → 再改内存 → 最后点亮 pageLSN"。
-// 一次高层操作会产生多条 Update，靠 prev_lsn 串成同一事务链：
-//   插入 = 数据区 + 槽数组 + 页头逻辑字段（≈3 条，触发 compact 则更多）
-//   删除 = 槽位置墓碑 + 页头逻辑字段（≈2 条）
-// pageLSN 是"日志的元数据"，直接写、不记日志。
-//
-// 【Slotted Page 布局】
-// ┌─ Page (4096 bytes) ─────────────────────────────────┐
-// │ [0..8)        PageHeader 逻辑字段（记日志）           │
-// │ [8..16)       page_lsn（不记日志）                    │
-// │ [16..16+N*4)  Slot Array（向高地址增长）              │
-// │ [..free..)    ↕ 空闲区 ↕                             │
-// │ [..4096)      Record Data（向低地址增长）             │
-// └─────────────────────────────────────────────────────┘
-
 use crate::config::PAGE_SIZE;
 use crate::record::Record;
 
@@ -32,31 +11,24 @@ use crate::storage::page_header::{
 use crate::types::{PageId, SlotId};
 use std::sync::Arc;
 
-
-// ==================== WAL 事务上下文（Phase 3 事务管理器的雏形） ====================
-
-/// 最小 WAL 上下文：负责给新日志填 `prev_lsn`、追加后推进 `last_lsn`。
-///
-/// Slice B 用它在一条语句内把多条 Update 串成链；Phase 3 会由真正的事务管理器创建/持有。
 pub struct WalContext {
     log: Arc<LogManager>,
     txn_id: TxnId,
     last_lsn: Lsn,
 }
 
-
 impl WalContext {
-    /// 用 TM 已分配的事务 id + Begin 的 lsn 起一个“Update 游标”
+    /// 用事务号和 Begin 的 LSN 建游标
     pub fn with_txn(log: Arc<LogManager>, txn_id: TxnId, begin_lsn: Lsn) -> WalContext {
         Self { log, txn_id, last_lsn: begin_lsn }
     }
 
-    /// 本上下文已产生的最后一条日志 LSN（= 下一条日志的 prev_lsn）
+    /// 返回已写最后一条日志的 LSN
     pub fn last_lsn(&self) -> Lsn {
         self.last_lsn
     }
 
-    /// 记录一次"页内字节区间写入"：before 必须已抓取，after 是即将写入的字节（二者等长）。
+    /// 记一条页内字节改写日志
     pub(crate) fn log_write(&mut self, page_id: PageId, offset: usize, before: Vec<u8>, after: &[u8]) -> Lsn {
         debug_assert_eq!(before.len(), after.len(), "物理日志要求 before/after 等长");
         let rec = LogRecord::Update {
@@ -72,21 +44,19 @@ impl WalContext {
         lsn
     }
 }
-/// 记日志再写内存：先快照 [offset, offset+buf.len()) 的旧字节作为 before，append 一条 Update，
-/// 再把新字节写进页（同时置脏）。
+/// 先记日志再写页
 fn logged_write(page: &mut Page, wal: &mut WalContext, offset: usize, buf: &[u8]) {
     let before = page.read_data(offset, buf.len()).to_vec();
     wal.log_write(page.id, offset, before, buf);
     page.write_data(offset, buf);
 }
 
-// ==================== Slot Array 操作 ====================
-
+/// 算槽条目在页内的偏移
 fn slot_offset_in_page(slot: usize) -> usize {
     PAGE_HEADER_SIZE + slot * SLOT_ENTRY_SIZE
 }
 
-/// 读一个槽的内容（offset, length）
+/// 读槽的偏移与长度
 fn read_slot(page: &Page, slot: usize) -> (u16, u16) {
     let off = slot_offset_in_page(slot);
     let buf = page.read_data(off, SLOT_ENTRY_SIZE);
@@ -94,9 +64,8 @@ fn read_slot(page: &Page, slot: usize) -> (u16, u16) {
     let length = u16::from_le_bytes(buf[2..4].try_into().unwrap());
     (offset, length)
 }
-/// 寻找一个可复用的槽位（offset==0 表示墓碑）
+/// 找一个墓碑槽来复用
 fn find_reusable_slot(page: &Page, slot_count: usize) -> Option<usize> {
-
     for s in 0..slot_count {
         let (offset, _) = read_slot(page, s);
         if offset == 0 {
@@ -106,7 +75,7 @@ fn find_reusable_slot(page: &Page, slot_count: usize) -> Option<usize> {
     None
 }
 
-/// 组装一个槽条目字节（offset==0 表示墓碑）
+/// 拼出 4 字节槽条目
 fn slot_bytes(offset: u16, length: u16) -> [u8; SLOT_ENTRY_SIZE] {
     let mut buf = [0u8; SLOT_ENTRY_SIZE];
     buf[0..2].copy_from_slice(&offset.to_le_bytes());
@@ -114,32 +83,24 @@ fn slot_bytes(offset: u16, length: u16) -> [u8; SLOT_ENTRY_SIZE] {
     buf
 }
 
-/// 直接写槽（不记日志）：仅供 compact 内部构建新状态，改动由 compact 汇总成一条 Update 记录
+/// 直接写槽，不记日志
 fn write_slot(page: &mut Page, slot: usize, offset: u16, length: u16) {
     let off = slot_offset_in_page(slot);
     page.write_data(off, &slot_bytes(offset, length));
 }
 
-// ==================== CRUD 操作 ====================
-
-/// 向页中插入一条记录（记 WAL：数据区 + 槽 + 页头三条 Update，最后点亮 pageLSN）
-///
-/// # Returns
-/// - `Some(slot_id)` — 插入成功
-/// - `None` — 空间不足（尝试压缩后仍不够则返回 None）
+/// 插一条记录，空间不够先压缩
 pub fn insert_record(page: &mut Page, record: &Record, wal: &mut WalContext) -> Option<SlotId> {
     let mut header = PageHeader::read_from_page(page);
     let record_data = record.data();
     let record_len = record_data.len() as u16;
     let needed = SLOT_ENTRY_SIZE as u16 + record_len;
 
-    // 仅处理“空间不够”：先试 compact，仍不够就点亮 pageLSN 后返回 None（换页由上层负责）
     if header.free_space() < needed {
         if header.has_tombstones() {
             compact(page, wal);
             header = PageHeader::read_from_page(page);
         }
-        // 空间仍不够则返回 None
         if header.free_space() < needed {
             if wal.last_lsn() != INVALID_LSN {
                 PageHeader::write_page_lsn(page, wal.last_lsn());
@@ -148,17 +109,14 @@ pub fn insert_record(page: &mut Page, record: &Record, wal: &mut WalContext) -> 
         }
     }
 
-    // ① 数据区永远写到新的 free_space_start 下方（复用的老洞要等 compaction 才回收）
     let data_offset = header.free_space_start - record_len;
     logged_write(page, wal, data_offset as usize, record_data);
 
-    // ② 选槽：优先复用墓碑槽，没有才追加到末尾
     let append_id = header.slot_count as usize;
     let slot_id = find_reusable_slot(page, append_id).unwrap_or(append_id);
     let is_reuse = slot_id < append_id;
     logged_write(page, wal, slot_offset_in_page(slot_id), &slot_bytes(data_offset, record_len));
 
-    // ③ 页头字段：只有“追加新槽”才让槽数组变长；复用则不动 slot_count/free_space_end
     if !is_reuse {
         header.slot_count += 1;
         header.free_space_end += SLOT_ENTRY_SIZE as u16;
@@ -168,12 +126,11 @@ pub fn insert_record(page: &mut Page, record: &Record, wal: &mut WalContext) -> 
     let hb = header.to_bytes();
     logged_write(page, wal, 0, &hb[..LOGGED_HEADER_SIZE]);
 
-    // ④ 点亮 pageLSN
     PageHeader::write_page_lsn(page, wal.last_lsn());
 
     Some(slot_id as SlotId)
 }
-/// 从页中读取指定槽位的记录（只读，不产生日志）
+/// 读指定槽位的记录
 pub fn read_record(page: &Page, slot: SlotId) -> std::io::Result<Record> {
     let header = PageHeader::read_from_page(page);
     let slot = slot as usize;
@@ -196,7 +153,7 @@ pub fn read_record(page: &Page, slot: SlotId) -> std::io::Result<Record> {
     Record::new(data)
 }
 
-/// 删除页中指定槽位的记录（记 WAL：槽置墓碑 + 页头两条 Update，最后点亮 pageLSN）
+/// 删指定槽位的记录打墓碑
 pub fn delete_record(page: &mut Page, slot: SlotId, wal: &mut WalContext) -> std::io::Result<()> {
     let mut header = PageHeader::read_from_page(page);
     let slot = slot as usize;
@@ -215,29 +172,18 @@ pub fn delete_record(page: &mut Page, slot: SlotId, wal: &mut WalContext) -> std
         ));
     }
 
-    // ① 槽位置为墓碑
     logged_write(page, wal, slot_offset_in_page(slot), &slot_bytes(0, 0));
 
-    // ② 页头 occupied_count
     header.decrement_occupied();
     let hb = header.to_bytes();
     logged_write(page, wal, 0, &hb[..LOGGED_HEADER_SIZE]);
 
-    // ③ 点亮 pageLSN
     PageHeader::write_page_lsn(page, wal.last_lsn());
 
     Ok(())
 }
 
-/// 原地改写一条记录：只动**数据区**和**槽长度**，不碰页头（行数没变）。
-///
-/// # Returns
-/// - `Ok(true)`  — 已原地覆盖
-/// - `Ok(false)` — 新记录比旧的长，右边是别的记录，长不出来；调用方退化成删+插
-///
-/// 【空间代价】变短时尾部会留下 (old_len - new_len) 字节的洞。
-/// 页头只跟踪 free_space_start/end，洞要等 compact 才回收，
-/// 而 compact 目前只在有墓碑时触发 —— 这个限制写进报告。
+/// 原地改写，变长则返回 false
 pub fn update_record(
     page: &mut Page,
     slot: SlotId,
@@ -264,25 +210,21 @@ pub fn update_record(
     let data = record.data();
     let new_len = data.len() as u16;
     if new_len > old_len {
-        return Ok(false);   // 一个字节都还没改
+        return Ok(false);
     }
 
-    // ① 数据区原地覆盖（只写 new_len 字节，尾部残留不动）
     logged_write(page, wal, offset as usize, data);
 
-    // ② 长度变了才改槽。等长时槽内容没变，不写这条冗余日志
     if new_len != old_len {
         logged_write(page, wal, slot_offset_in_page(slot), &slot_bytes(offset, new_len));
     }
 
-    // ③ 点亮 pageLSN
     PageHeader::write_page_lsn(page, wal.last_lsn());
 
     Ok(true)
 }
 
-/// 扫描页中所有存活的记录（只读，不产生日志）
-
+/// 扫出页内所有存活记录
 pub fn scan_page(page: &Page) -> Vec<(SlotId, Record)> {
     let header = PageHeader::read_from_page(page);
     let mut records = Vec::new();
@@ -301,12 +243,7 @@ pub fn scan_page(page: &Page) -> Vec<(SlotId, Record)> {
     records
 }
 
-// ==================== Compaction（碎片压缩） ====================
-
-/// 压缩页内碎片：把所有存活记录移到页尾，回收墓碑空间。
-///
-/// 教学简化：把整个"槽数组 + 数据区" [PAGE_HEADER_SIZE..PAGE_SIZE) 的新旧快照
-/// 作为**一条**等长 Update 记录（before/after 各 4080 字节），再对页头单独记一条。
+/// 压缩页内碎片
 fn compact(page: &mut Page, wal: &mut WalContext) {
     let header = PageHeader::read_from_page(page);
 
@@ -342,11 +279,9 @@ fn compact(page: &mut Page, wal: &mut WalContext) {
         write_slot(page, i, this_offset, data.len() as u16);
     }
 
-    // 汇总整块 body 的新旧，作为一条 Update 记录
     let body_after = page.read_data(body_off, body_len);
     wal.log_write(page.id, body_off, body_before, body_after);
 
-    // 页头逻辑字段
     let mut new_header = PageHeader::read_from_page(page);
     new_header.free_space_start = new_free_start;
     new_header.free_space_end = new_free_end;
@@ -359,6 +294,7 @@ fn compact(page: &mut Page, wal: &mut WalContext) {
 mod tests {
     use super::*;
 
+    /// 造一个空白测试页
     fn make_test_page() -> Page {
         let mut page = Page::new(1);
         let header = PageHeader::new();
@@ -367,7 +303,7 @@ mod tests {
         page
     }
 
-    /// 为单个测试创建独立日志文件，避免并行测试互相干扰
+    /// 建带独立日志的 WAL 上下文
     fn test_wal(tag: &str) -> WalContext {
         let _ = std::fs::create_dir_all("./data");
         let path = format!("./data/test_page_ops_{}.log", tag);
@@ -376,6 +312,7 @@ mod tests {
         WalContext::with_txn(lm, 1, INVALID_LSN)
     }
 
+    /// 测试插入后能读回
     #[test]
     fn test_insert_and_read() {
         let mut page = make_test_page();
@@ -389,6 +326,7 @@ mod tests {
         assert_eq!(restored.data(), record.data());
     }
 
+    /// 测试插入会写日志并点亮 pageLSN
     #[test]
     fn test_insert_writes_update_log_and_page_lsn() {
         let mut page = make_test_page();
@@ -398,12 +336,11 @@ mod tests {
         let rec = Record::new(b"logged!".to_vec()).unwrap();
         let _slot = insert_record(&mut page, &rec, &mut wal).unwrap();
 
-        // 产生了日志
         assert!(wal.last_lsn() > INVALID_LSN, "insert 必须 append Update 日志");
-        // pageLSN 被点亮，等于本次操作最后一条日志的 LSN
         assert_eq!(PageHeader::read_page_lsn(&page), wal.last_lsn());
     }
 
+    /// 测试连续插入直到放不下
     #[test]
     fn test_insert_multiple() {
         let mut page = make_test_page();
@@ -424,6 +361,7 @@ mod tests {
         assert!(count > 100, "should fit over 100 small records, got {}", count);
     }
 
+    /// 测试删除后槽位可复用
     #[test]
     fn test_delete_and_reinsert() {
         let mut page = make_test_page();
@@ -448,6 +386,7 @@ mod tests {
         assert_eq!(restored.data(), r3.data());
     }
 
+    /// 测试扫描返回全部存活记录
     #[test]
     fn test_scan_page() {
         let mut page = make_test_page();
@@ -470,6 +409,7 @@ mod tests {
         assert_eq!(results[2].1.data(), b"ccc");
     }
 
+    /// 测试删不存在的槽会报错
     #[test]
     fn test_delete_nonexistent_slot() {
         let mut page = make_test_page();
@@ -477,12 +417,14 @@ mod tests {
         assert!(delete_record(&mut page, 3, &mut wal).is_err());
     }
 
+    /// 测试读空槽会报错
     #[test]
     fn test_read_empty_slot() {
         let page = make_test_page();
         assert!(read_record(&page, 0).is_err());
     }
 
+    /// 测试压缩能回收空间
     #[test]
     fn test_compaction_reclaims_space() {
         let mut page = make_test_page();

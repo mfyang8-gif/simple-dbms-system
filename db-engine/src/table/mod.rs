@@ -14,11 +14,6 @@ use crate::storage::free_page_manager::FreePageManager;
 use crate::storage::page_header::PageHeader;
 use crate::storage::page_ops;
 use crate::types::{PageId, RowId};
-// ★ [Slice B 修改] 新增：自动提交事务 id。
-//   Slice B 暂无事务管理器，每条语句用固定 id；Phase 3 会替换为真实 txn_id。
-
-
-// ==================== 列类型与约束定义 ====================
 
 #[derive(Debug, Clone)]
 pub enum ColumnType {
@@ -27,6 +22,7 @@ pub enum ColumnType {
 }
 
 impl ColumnType {
+    /// 是否 INT 类型
     pub fn is_int(&self) -> bool {
         matches!(self, ColumnType::Int)
     }
@@ -38,7 +34,6 @@ pub enum DefaultVal {
     Varchar(String),
 }
 
-/// 列定义（包含所有常见 SQL 约束的元数据）
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
@@ -49,16 +44,11 @@ pub struct Column {
     pub primary_key: bool,
     pub unique: bool,
     pub foreign_key: Option<(String, String)>,
-    /// 【历史遗留】列级 CHECK 的原文。
-    ///
-    /// 从 CATALOG_VERSION 2 起，CHECK 统一挪到表级 `Table::checks`，
-    /// 这个字段只在读旧文件时出现——`TableMeta::deserialize` 会把读到的值
-    /// 提升成表级约束。新写入的表它恒为 `None`。
-    /// 序列化格式保留，是为了旧库还能被打开（每列多 1 字节标志）。
     pub check: Option<String>,
 }
 
 impl Column {
+    /// 建一个 INT 列
     pub fn int(name: &str) -> Self {
         Self {
             name: name.to_string(), col_type: ColumnType::Int,
@@ -67,6 +57,7 @@ impl Column {
         }
     }
 
+    /// 建一个 VARCHAR 列
     pub fn varchar(name: &str, max_len: usize) -> Self {
         Self {
             name: name.to_string(), col_type: ColumnType::Varchar(max_len),
@@ -75,26 +66,29 @@ impl Column {
         }
     }
 
+    /// 设成非空
     pub fn not_null(mut self) -> Self { self.nullable = false; self }
+    /// 设 INT 默认值
     pub fn default_int(mut self, value: u32) -> Self { self.default_value = Some(DefaultVal::Int(value)); self }
+    /// 设字符串默认值
     pub fn default_varchar(mut self, value: &str) -> Self { self.default_value = Some(DefaultVal::Varchar(value.to_string())); self }
+    /// 设自增
     pub fn auto_increment(mut self) -> Self { self.auto_increment = true; self }
+    /// 设主键
     pub fn primary_key(mut self) -> Self { self.primary_key = true; self.nullable = false; self.unique = true; self }
+    /// 设唯一
     pub fn unique(mut self) -> Self { self.unique = true; self }
+    /// 设外键引用
     pub fn references(mut self, table: &str, column: &str) -> Self { self.foreign_key = Some((table.to_string(), column.to_string())); self }
-    // 注：原来的 `check()` builder 已删除。CHECK 现在是表级约束，
-    // 由 `Table::new` 直接接收 `Vec<Expr>`，不再挂在单列上。
 
-    // ========== 序列化：列定义 → 字节流 ==========
+    /// 列定义序列化成字节
     pub fn serialize(&self) -> Vec<u8> {
         let mut buf = Vec::new();
 
-        // name
         let nb = self.name.as_bytes();
         buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
         buf.extend_from_slice(nb);
 
-        // col_type
         match &self.col_type {
             ColumnType::Int => buf.push(0),
             ColumnType::Varchar(max_len) => {
@@ -103,14 +97,12 @@ impl Column {
             }
         }
 
-        // flags: bit0=nullable, bit1=auto_increment, bit2=primary_key, bit3=unique
         let flags = (if self.nullable { 1 } else { 0 })
             | (if self.auto_increment { 2 } else { 0 })
             | (if self.primary_key { 4 } else { 0 })
             | (if self.unique { 8 } else { 0 });
         buf.push(flags);
 
-        // default_value
         match &self.default_value {
             None => buf.push(0),
             Some(DefaultVal::Int(v)) => {
@@ -125,7 +117,6 @@ impl Column {
             }
         }
 
-        // foreign_key
         match &self.foreign_key {
             None => buf.push(0),
             Some((table, column)) => {
@@ -139,7 +130,6 @@ impl Column {
             }
         }
 
-        // check
         match &self.check {
             None => buf.push(0),
             Some(condition) => {
@@ -153,9 +143,8 @@ impl Column {
         buf
     }
 
-    // ========== 反序列化：字节流 → 列定义 ==========
+    /// 从字节还原列定义
     pub fn deserialize(data: &[u8], offset: &mut usize) -> std::io::Result<Self> {
-        // name
         if *offset + 2 > data.len() { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "column name length")); }
         let name_len = u16::from_le_bytes(data[*offset..*offset + 2].try_into().unwrap()) as usize;
         *offset += 2;
@@ -164,7 +153,6 @@ impl Column {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("column name: {}", e)))?.to_string();
         *offset += name_len;
 
-        // col_type
         if *offset >= data.len() { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "col_type")); }
         let type_tag = data[*offset]; *offset += 1;
         let col_type = match type_tag {
@@ -178,7 +166,6 @@ impl Column {
             _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unknown type tag {}", type_tag))),
         };
 
-        // flags
         if *offset >= data.len() { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "flags")); }
         let flags = data[*offset]; *offset += 1;
         let nullable = (flags & 1) != 0;
@@ -186,7 +173,6 @@ impl Column {
         let primary_key = (flags & 4) != 0;
         let unique = (flags & 8) != 0;
 
-        // default_value
         if *offset >= data.len() { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "default flag")); }
         let has_default = data[*offset]; *offset += 1;
         let default_value = match has_default {
@@ -209,7 +195,6 @@ impl Column {
             _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unknown default tag {}", has_default))),
         };
 
-        // foreign_key
         if *offset >= data.len() { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "fk flag")); }
         let has_fk = data[*offset]; *offset += 1;
         let foreign_key = if has_fk == 0 {
@@ -231,7 +216,6 @@ impl Column {
             Some((table, column))
         };
 
-        // check
         if *offset >= data.len() { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "check flag")); }
         let has_check = data[*offset]; *offset += 1;
         let check = if has_check == 0 {
@@ -250,36 +234,20 @@ impl Column {
     }
 }
 
-// ==================== CHECK 约束 ====================
-//
-// CHECK 是**表级**约束：一条条件可以同时引用多列，比如
-// `CHECK (start_date <= end_date)`。挂在单列上表达不了这种关系，
-// 所以统一存成 `Vec<CheckRule>`。
-//
-// 每条规则存两份表示：
-//   raw  —— 原始 SQL 文本，写回 Catalog 用
-//   expr —— 打开表时解析出的 AST，插入/更新时直接求值
-//
-// 为什么不存 AST 二进制：AST 每加一个变体，二进制格式就得跟着升一次版本；
-// 存文本只要 lexer/parser 能读回来就永远兼容。代价是打开表时多解析一次
-// （每张表一次，不在每行上）。
-
 #[derive(Debug, Clone)]
 pub struct CheckRule {
-    /// 原始条件文本（不含外层 CHECK 和括号）
     pub raw: String,
-    /// 打开表时解析一次；插入/更新时直接复用，不重复解析
     pub expr: Expr,
 }
 
 impl CheckRule {
-    /// 从 AST 建规则，同时算出文本形态（CREATE TABLE 走这条）
+    /// 由表达式建 CHECK 规则
     pub fn from_expr(expr: Expr) -> Self {
         let raw = expr_to_sql(&expr);
         Self { raw, expr }
     }
 
-    /// 从文本建规则（读目录、ALTER 走这条）；语法错在打开表阶段就暴露
+    /// 由文本解析 CHECK 规则
     pub fn parse(raw: &str) -> std::io::Result<Self> {
         let expr = crate::sql::parser::parse_expression(raw).map_err(|e| {
             std::io::Error::new(
@@ -291,11 +259,7 @@ impl CheckRule {
     }
 }
 
-/// 把一行按 schema 解成 `Vec<Value>`，供 CHECK 求值使用。
-///
-/// 和 `RowCursor` 的区别：这里只做"整行摊平"，不做任何类型转换；
-/// NULL 保留成 `Value::Null`（不是跳过），因为 CHECK 的 NULL 语义要靠它区分
-/// "unknown 放过"和"false 拒绝"。
+/// 把一行摊成值数组
 fn row_values(row: &Row, columns: &[Column]) -> std::io::Result<Vec<Value>> {
     let mut cursor = row.cursor_with_cols(columns.len())?;
     let mut out = Vec::with_capacity(columns.len());
@@ -314,9 +278,6 @@ fn row_values(row: &Row, columns: &[Column]) -> std::io::Result<Vec<Value>> {
     Ok(out)
 }
 
-
-// ==================== Schema 绑定的 RowBuilder ====================
-
 pub struct TypedRowBuilder<'a> {
     builder: RowBuilder,
     columns: &'a [Column],
@@ -324,9 +285,10 @@ pub struct TypedRowBuilder<'a> {
 }
 
 impl<'a> TypedRowBuilder<'a> {
+    /// 绑定列定义建写行器
     pub fn new(columns: &'a [Column]) -> Self { Self { builder: RowBuilder::new(), columns, current_col: 0 } }
 
-    /// 取当前列；写超列数时给个错，而不是 panic 越界
+    /// 取当前列，越界报错
     fn current_column(&self) -> std::io::Result<&'a Column> {
         self.columns.get(self.current_col).ok_or_else(|| std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -334,6 +296,7 @@ impl<'a> TypedRowBuilder<'a> {
         ))
     }
 
+    /// 校验类型后写 INT
     pub fn put_int(mut self, value: u32) -> std::io::Result<Self> {
         let col = self.current_column()?;
         if col.col_type.is_int() {
@@ -345,6 +308,7 @@ impl<'a> TypedRowBuilder<'a> {
         }
     }
 
+    /// 校验长度后写字符串
     pub fn put_varchar(mut self, value: &str) -> std::io::Result<Self> {
         let col = self.current_column()?.clone();
         if let ColumnType::Varchar(max_len) = col.col_type {
@@ -360,7 +324,7 @@ impl<'a> TypedRowBuilder<'a> {
         }
     }
 
-    /// 写入 NULL：列被声明为 NOT NULL（包括 PRIMARY KEY）时直接拒
+    /// 写空值，非空列拒绝
     pub fn put_null(mut self) -> std::io::Result<Self> {
         let col = self.current_column()?.clone();
         if !col.nullable {
@@ -374,6 +338,7 @@ impl<'a> TypedRowBuilder<'a> {
         Ok(self)
     }
 
+    /// 校验列数后成行
     pub fn build(self) -> std::io::Result<Row> {
         if self.current_col != self.columns.len() {
             return Err(std::io::Error::new(
@@ -385,8 +350,6 @@ impl<'a> TypedRowBuilder<'a> {
     }
 }
 
-// ==================== 表管理器 ====================
-
 pub struct Table {
     pub name: String,
     pub columns: Vec<Column>,
@@ -396,13 +359,12 @@ pub struct Table {
     record_count: u32,
     buffer_pool: Arc<BufferPool>,
     data_pages: Vec<PageId>,
-    /// AUTO_INCREMENT 的下一个分配值 (列名 -> next_id)
     auto_increment_next: HashMap<String, u32>,
-    /// 表级 CHECK 约束；空 = 没有约束
     checks: Vec<CheckRule>,
 }
 
 impl Table {
+    /// 建表并初始化首页
     pub fn new(name: String, columns: Vec<Column>, first_data_page: PageId, buffer_pool: Arc<BufferPool>, checks: Vec<Expr>) -> std::io::Result<Self> {
         let page_ref = buffer_pool.fetch_page(first_data_page)?;
         {
@@ -425,6 +387,7 @@ impl Table {
         })
     }
 
+    /// 从目录元数据还原表
     pub fn from_meta(meta: &crate::catalog::TableMeta, buffer_pool: Arc<BufferPool>) -> std::io::Result<Self> {
         let mut auto_increment_next = HashMap::new();
         for col in &meta.columns {
@@ -433,8 +396,6 @@ impl Table {
             }
         }
 
-        // 解析失败直接返回错误：一条坏 CHECK 会让整张表打不开，
-        // 这比"悄悄忽略约束、以为数据合规"要安全。
         let mut checks = Vec::with_capacity(meta.checks.len());
         for raw in &meta.checks {
             checks.push(CheckRule::parse(raw)?);
@@ -453,14 +414,10 @@ impl Table {
         })
     }
 
-    /// 表级 CHECK 约束的只读视图（Catalog 写回时把 raw 存进 TableMeta）
+    /// 返回表级 CHECK 规则
     pub fn checks(&self) -> &[CheckRule] { &self.checks }
 
-    /// 用一组列值校验所有 CHECK 约束。
-    ///
-    /// 三值逻辑：只有**明确为 false** 才拒绝；true 通过，unknown（涉及 NULL）也通过。
-    /// 这是 SQL 标准行为——`CHECK (age >= 18)` 碰到 age 是 NULL 时，
-    /// 比较结果是 unknown，约束不成立也不违反，行照样能插。
+    /// 逐条校验 CHECK 约束
     pub(crate) fn check_constraints(&self, vals: &[Value]) -> std::io::Result<()> {
         if self.checks.is_empty() {
             return Ok(());
@@ -480,11 +437,7 @@ impl Table {
         Ok(())
     }
 
-    // 注：`alter_check_constraint` 已删除。
-    // CHECK 改成表级约束后，按列名替换单条条件这件事本身就不成立了
-    // （一条条件可能跨多列）。要加/删约束应走 `ALTER TABLE ... ADD CHECK`，
-    // 目前未实现，见 README 的约束边界。
-
+    /// 改某列默认值
     pub fn alter_default(&mut self, column_name: &str, new_default: Option<DefaultVal>) -> std::io::Result<()> {
         let col = self.columns.iter_mut()
             .find(|c| c.name == column_name)
@@ -496,6 +449,7 @@ impl Table {
         Ok(())
     }
 
+    /// 改某列是否可空
     pub fn alter_nullable(&mut self, column_name: &str, nullable: bool) -> std::io::Result<()> {
         let col = self.columns.iter_mut()
             .find(|c| c.name == column_name)
@@ -507,6 +461,7 @@ impl Table {
         Ok(())
     }
 
+    /// 改列名并同步约束
     pub fn rename_column(&mut self, old_name: &str, new_name: &str) -> std::io::Result<()> {
         if old_name == new_name { return Ok(()); }
 
@@ -525,8 +480,6 @@ impl Table {
             ))?;
         col.name = new_name.to_string();
 
-        // 改列名不影响 CHECK：条件里存的是列名字符串，这里不同步改就会在求值时
-        // 报 "column not found"。做法是把每条规则里引用旧名的 Column 换掉。
         self.rename_in_checks(old_name, new_name);
 
         if let Some(next_id) = self.auto_increment_next.remove(old_name) {
@@ -536,8 +489,9 @@ impl Table {
         Ok(())
     }
 
-    /// 把 CHECK 表达式里引用 `old` 的裸列名换成 `new`，并重算文本形态。
+    /// 把约束里的旧列名换成新名
     fn rename_in_checks(&mut self, old: &str, new: &str) {
+        /// 递归替换表达式里的列名
         fn walk(e: &mut Expr, old: &str, new: &str) {
             match e {
                 Expr::Column(name) => {
@@ -559,6 +513,7 @@ impl Table {
         }
     }
 
+    /// 加一列
     pub fn add_column(&mut self, column: Column) -> std::io::Result<()> {
         if self.columns.iter().any(|c| c.name == column.name) {
             return Err(std::io::Error::new(
@@ -575,6 +530,7 @@ impl Table {
         Ok(())
     }
 
+    /// 删一列
     pub fn drop_column(&mut self, column_name: &str) -> std::io::Result<()> {
         let pos = self.columns.iter()
             .position(|c| c.name == column_name)
@@ -595,15 +551,16 @@ impl Table {
         Ok(())
     }
 
+    /// 返回列定义
     pub fn columns(&self) -> &[Column] { &self.columns }
 
+    /// 建写行器
     pub fn new_row(&self) -> TypedRowBuilder<'_> { TypedRowBuilder::new(&self.columns) }
 
-    /// 高层插入接口：带有完整的约束校验与自增填充
+    /// 校验后插入一行
     pub fn insert_row(&mut self, row: Row, free_mgr: &mut FreePageManager, catalog: &mut crate::catalog::Catalog, txn_mgr: &Arc<Mutex<TransactionManager>>, txn: Option<TxnId>) -> std::io::Result<RowId> {
         let filled_row = self.fill_auto_increment(row)?;
         self.check_unique_constraints(&filled_row)?;
-        // CHECK 放在自增填充之后：约束可能引用自增列，那时它才拿到真正的号
         let vals = row_values(&filled_row, &self.columns)?;
         self.check_constraints(&vals)?;
         let record = filled_row.to_record()?;
@@ -611,7 +568,7 @@ impl Table {
         self.insert_raw(&record, free_mgr, catalog, txn_mgr, txn)
     }
 
-    /// 按列类型消耗游标上的一格（NULL 列不读值区字节，但列下标照样前进）
+    /// 跳过游标上一格
     fn skip_one_col(cursor: &mut RowCursor, col: &Column) -> std::io::Result<()> {
         match &col.col_type {
             ColumnType::Int => { cursor.get_int_opt()?; }
@@ -620,6 +577,7 @@ impl Table {
         Ok(())
     }
 
+    /// 给自增列发号
     fn fill_auto_increment(&mut self, row: Row) -> std::io::Result<Row> {
         let auto_cols: Vec<usize> = self.columns.iter().enumerate()
             .filter(|(_, c)| c.auto_increment).map(|(i, _)| i).collect();
@@ -631,7 +589,6 @@ impl Table {
 
         for (i, col) in self.columns.iter().enumerate() {
             if auto_cols.contains(&i) {
-                // 自增列：用户给的值（包括 NULL）一律丢掉，由系统发号
                 Self::skip_one_col(&mut cursor, col)?;
 
                 let next_id = self.auto_increment_next.entry(col.name.clone()).or_insert(1);
@@ -658,11 +615,7 @@ impl Table {
         Ok(builder.build())
     }
 
-    /// 唯一列冲突判定。
-    /// 【逐列独立判定】每个 unique/主键列单独算：`PRIMARY KEY` 与 `UNIQUE` 是两个互不相干的约束，
-    /// 不能把多列当成一个复合键整体比较（否则 (1,'A') 与 (2,'A') 会被判不等，漏掉 code 冲突）。
-    /// SQL 标准：NULL 与任何值都不相等，所以**某唯一列为 NULL 的行不参与该列的冲突判定**，
-    /// 允许该列出现多个 NULL（但不能因此跳过其它列的判定）。MySQL InnoDB 就是这么做的。
+    /// 查主键与唯一列是否撞
     fn check_unique_constraints(&self, new_row: &Row) -> std::io::Result<()> {
         let unique_cols: Vec<usize> = self.columns.iter().enumerate()
             .filter(|(_, col)| col.primary_key || col.unique).map(|(i, _)| i).collect();
@@ -670,7 +623,6 @@ impl Table {
         if unique_cols.is_empty() { return Ok(()); }
         let new_values = self.extract_column_values(new_row, &unique_cols)?;
 
-        // 扫一遍旧行，按列收集“已被占用的非 NULL 值”：occupied[pos] 对应 unique_cols[pos]
         let mut occupied: Vec<Vec<Vec<u8>>> = vec![Vec::new(); unique_cols.len()];
         for (_, existing_record) in self.scan_all()? {
             let existing_row = Row::from_record(&existing_record);
@@ -680,7 +632,6 @@ impl Table {
             }
         }
 
-        // 逐列比对：该列的新值只要落在旧值集合里就冲突（NULL 跳过）
         for (pos, &col_idx) in unique_cols.iter().enumerate() {
             if let Some(new_val) = &new_values[pos] {
                 if occupied[pos].iter().any(|e| e == new_val) {
@@ -696,8 +647,7 @@ impl Table {
         Ok(())
     }
 
-    /// 抽出指定列的字节用于比较；None 代表 NULL。
-    /// 用 Option 而不是把 NULL 编码成空字节，是为了不让“空字符串”与 NULL 撞车。
+    /// 取指定列的字节
     fn extract_column_values(&self, row: &Row, col_indices: &[usize]) -> std::io::Result<Vec<Option<Vec<u8>>>> {
         let mut values = Vec::new();
         let mut cursor = row.cursor_with_cols(self.columns.len())?;
@@ -718,7 +668,7 @@ impl Table {
         Ok(values)
     }
 
-    /// 提交或回滚事务
+    /// 语句收尾提交或续链
     fn finish_stmt(txn_mgr: &Arc<Mutex<TransactionManager>>, txn_id: TxnId, lsn: Lsn, auto_commit: bool) {
         let mut tm = txn_mgr.lock().unwrap();
         if auto_commit {
@@ -728,9 +678,8 @@ impl Table {
         }
     }
 
-    /// 纯底层插入，绕过所有校验逻辑（内部使用）
+    /// 不做校验直接落盘
     pub fn insert_raw(&mut self, record: &Record, free_mgr: &mut FreePageManager, catalog: &mut crate::catalog::Catalog, txn_mgr: &Arc<Mutex<TransactionManager>>, txn: Option<TxnId>) -> std::io::Result<RowId> {
-        // ① 事务上下文：显式事务用外层 id 续链；否则自己开（自动提交）
         let (txn_id, start_lsn, auto_commit) = match txn {
             Some(id) => (id, txn_mgr.lock().unwrap().last_lsn(id), false),
             None => {
@@ -744,15 +693,11 @@ impl Table {
         let page_ref = self.buffer_pool.fetch_page(last_page)?;
         if let Some(slot) = page_ops::insert_record(&mut page_ref.write().unwrap(), record, &mut wal) {
             self.record_count += 1;
-            // 行数变了就要同步给目录（只改内存，不刷盘）。
-            // 少了这一行，Catalog 里的 record_count 会永远停在 0 —— 它只在
-            // 「当前页满了、开新页」那条分支里被写过一次。
             catalog.set_record_count(&self.name, self.record_count);
             Self::finish_stmt(txn_mgr, txn_id, wal.last_lsn(), auto_commit);
             return Ok(RowId::new(last_page, slot));
         }
 
-        // 当前页已满，分配新页
         let new_page_id = free_mgr.find_free_page().unwrap();
         free_mgr.mark_used(new_page_id);
 
@@ -770,7 +715,6 @@ impl Table {
             }
         }
 
-        // ③ 两次都失败：自动提交模式声明事务作废；显式事务只续链，不终止整个事务
         if auto_commit {
             txn_mgr.lock().unwrap().abort(txn_id);
         } else {
@@ -778,12 +722,13 @@ impl Table {
         }
         Err(std::io::Error::new(std::io::ErrorKind::Other, "Insert failed"))
     }
+    /// 按行标识读一行
     pub fn read(&self, row_id: RowId) -> std::io::Result<Record> {
         page_ops::read_record(&self.buffer_pool.fetch_page(row_id.page_id)?.read().unwrap(), row_id.slot_id)
     }
 
+    /// 删一行并收尾事务
     pub fn delete(&mut self, row_id: RowId, txn_mgr: &Arc<Mutex<TransactionManager>>, txn: Option<TxnId>) -> std::io::Result<()> {
-        // 事务上下文：显式事务续链；否则自动提交
         let (txn_id, start_lsn, auto_commit) = match txn {
             Some(id) => (id, txn_mgr.lock().unwrap().last_lsn(id), false),
             None => {
@@ -815,8 +760,7 @@ impl Table {
         }
     }
 
-    /// 原地改写 row_id 那一格。
-    /// `Ok(true)` = 已原地覆盖；`Ok(false)` = 记录变长放不下，**页里一个字节都没动**。
+    /// 变短则原地改，变长返回 false
     pub fn try_update_in_place(
         &mut self,
         row_id: RowId,
@@ -826,13 +770,11 @@ impl Table {
     ) -> std::io::Result<bool> {
         let record = row.to_record()?;
 
-        // 先量长度再开事务：变长时直接返回，不产生一对空的 Begin/Commit 日志
         let old_len = self.read(row_id)?.data().len();
         if record.data().len() > old_len {
             return Ok(false);
         }
 
-        // 与 delete/insert_raw 同一套事务上下文
         let (txn_id, start_lsn, auto_commit) = match txn {
             Some(id) => (id, txn_mgr.lock().unwrap().last_lsn(id), false),
             None => {
@@ -849,12 +791,10 @@ impl Table {
             &mut wal,
         );
         match result {
-            // 原地成功：行数不变，record_count 不动
             Ok(true) => {
                 Self::finish_stmt(txn_mgr, txn_id, wal.last_lsn(), auto_commit);
                 Ok(true)
             }
-            // 兜底（理论上不会走到）：事务收尾后交给调用方删+插
             Ok(false) => {
                 Self::finish_stmt(txn_mgr, txn_id, wal.last_lsn(), auto_commit);
                 Ok(false)
@@ -870,7 +810,7 @@ impl Table {
         }
     }
 
-    /// 扫描表内所有记录
+    /// 扫出全表记录
     pub fn scan_all(&self) -> std::io::Result<Vec<(RowId, Record)>> {
         let mut results = Vec::new();
         for &page_id in &self.data_pages {
@@ -881,12 +821,16 @@ impl Table {
         Ok(results)
     }
 
+    /// 返回行数
     pub fn record_count(&self) -> u32 { self.record_count }
+    /// 返回页数
     pub fn page_count(&self) -> u32 { self.page_count }
+    /// 返回数据页列表
     pub fn data_pages(&self) -> &[PageId] { &self.data_pages }
 }
 
 impl std::fmt::Display for Table {
+    /// 显示表名与规模
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let col_names: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
         write!(f, "Table '{}' [{}] pages={}, records={}", self.name, col_names.join(", "), self.page_count, self.record_count)

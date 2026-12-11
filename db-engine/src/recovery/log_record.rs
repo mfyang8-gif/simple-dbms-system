@@ -1,57 +1,18 @@
-// src/recovery/log_record.rs
-//
-// 【模块职责】
-// 定义 WAL 日志记录的格式与序列化/反序列化。
-//
-// 【日志类型（ARIES-lite）】
-// - Begin / Commit / Abort / End : 事务生命周期
-// - Update                        : 物理日志，记录页内字节的 before/after 镜像
-// - Compensate (CLR)              : 撤销时写的补偿日志，保证 undo 幂等、不重复
-// - Checkpoint                    : 检查点，加速恢复（记录活跃事务 + 脏页表）
-//
-// 【LSN 语义】
-// LSN 采用"字节偏移量"语义（借鉴 InnoDB）：一条记录的 LSN = 它在日志流中的结束偏移量。
-// 由于 LSN 字段定宽（8 字节），记录长度与 LSN 取值无关，
-// 因此 LogManager 可先按占位 LSN 序列化测长、再原地回填真实 LSN（见 LSN_FIELD_OFFSET）。
-//
-// 【磁盘格式（含 CRC 校验）】
-// ┌─ frame ───────────────────────────────────────────────┐
-// │ [u32 body_len][u32 crc32][body...]                     │
-// └────────────────────────────────────────────────────────┘
-// body:
-//   [u8 tag][u64 lsn][type-specific fields...]
-//
-// - body_len：帧体字节数（长度前缀分帧，支持变长 body 的顺序扫描）。
-// - crc32：覆盖整个 body 的校验和，用于检测"撕裂尾"之外的静默数据损坏（bit rot）。
-//   注意：LogManager::append 回填真实 LSN 会改变 body，因此必须重算并回填 CRC。
-
 use crate::recovery::lsn::{Lsn, INVALID_LSN};
 use crate::types::PageId;
 
-/// 事务 ID
 pub type TxnId = u64;
 
-// ==================== 帧布局常量 ====================
-
-/// 长度前缀（body_len）字节数
 pub const LEN_PREFIX_SIZE: usize = 4;
 
-/// CRC 字段字节数
 pub const CRC_SIZE: usize = 4;
 
-/// 帧头总大小 = 长度前缀 + CRC（body 之前的固定部分）
-pub const FRAME_HEADER_SIZE: usize = LEN_PREFIX_SIZE + CRC_SIZE; // = 8
+pub const FRAME_HEADER_SIZE: usize = LEN_PREFIX_SIZE + CRC_SIZE;
 
-/// CRC 字段在帧内的偏移（紧跟 body_len 之后）
-pub const CRC_FIELD_OFFSET: usize = LEN_PREFIX_SIZE; // = 4
+pub const CRC_FIELD_OFFSET: usize = LEN_PREFIX_SIZE;
 
-/// LSN 字段在帧内的起始字节偏移。
-/// 帧布局 `[u32 body_len][u32 crc][u8 tag][u64 lsn][...]`，
-/// 故 LSN 位于 `4 + 4 + 1 = 9` 处。
-/// `LogManager` 据此原地回填真实 LSN，随后重算 CRC。
-pub const LSN_FIELD_OFFSET: usize = FRAME_HEADER_SIZE + 1; // = 9
+pub const LSN_FIELD_OFFSET: usize = FRAME_HEADER_SIZE + 1;
 
-// ==================== 类型标签 ====================
 const TAG_BEGIN: u8 = 1;
 const TAG_COMMIT: u8 = 2;
 const TAG_ABORT: u8 = 3;
@@ -60,15 +21,12 @@ const TAG_UPDATE: u8 = 5;
 const TAG_COMPENSATE: u8 = 6;
 const TAG_CHECKPOINT: u8 = 7;
 
-/// 一条 WAL 日志记录
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogRecord {
     Begin { txn_id: TxnId },
     Commit { txn_id: TxnId },
     Abort { txn_id: TxnId },
     End { txn_id: TxnId },
-
-    /// 物理更新日志：把 page_id 页 offset 处的字节从 before 改成 after
     Update {
         txn_id: TxnId,
         prev_lsn: Lsn,
@@ -77,8 +35,6 @@ pub enum LogRecord {
         before: Vec<u8>,
         after: Vec<u8>,
     },
-
-    /// 补偿日志（CLR）：undo 某条 Update 时写入
     Compensate {
         txn_id: TxnId,
         prev_lsn: Lsn,
@@ -87,8 +43,6 @@ pub enum LogRecord {
         before: Vec<u8>,
         undo_next_lsn: Lsn,
     },
-
-    /// 检查点
     Checkpoint {
         active_txns: Vec<(TxnId, Lsn)>,
         dirty_page_table: Vec<(PageId, Lsn)>,
@@ -96,7 +50,7 @@ pub enum LogRecord {
 }
 
 impl LogRecord {
-    /// 序列化为完整帧：`[body_len][crc][body]`（含真实 LSN）
+    /// 序列化成完整日志帧
     pub fn serialize(&self, lsn: Lsn) -> Vec<u8> {
         let mut body = Vec::new();
 
@@ -149,7 +103,6 @@ impl LogRecord {
             }
         }
 
-        // 计算并写入帧头：[body_len][crc][body]
         let crc = crc32(&body);
         let mut out = Vec::with_capacity(FRAME_HEADER_SIZE + body.len());
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -158,15 +111,12 @@ impl LogRecord {
         out
     }
 
-    /// 序列化后的总帧长（含 8 字节帧头）。
-    /// 由于 LSN / CRC 字段均定宽，此长度与二者取值无关，
-    /// 可安全地用占位 LSN 测长，再回填真实 LSN 与 CRC。
+    /// 返回整帧字节数
     pub fn serialized_len(&self) -> usize {
         self.serialize(INVALID_LSN).len()
     }
 
-    /// 从 body（不含 8 字节帧头）反序列化，返回 (记录, 该记录的 LSN)。
-    /// 调用方需先自行用 crc32 校验 body 完整性。
+    /// 从帧体还原记录与 LSN
     pub fn deserialize_body(body: &[u8]) -> std::io::Result<(LogRecord, Lsn)> {
         let mut pos = 0usize;
         let tag = read_u8(body, &mut pos)?;
@@ -223,6 +173,7 @@ impl LogRecord {
         Ok((record, lsn))
     }
 
+    /// 取记录所属事务号
     pub fn txn_id(&self) -> Option<TxnId> {
         match self {
             LogRecord::Begin { txn_id }
@@ -235,6 +186,7 @@ impl LogRecord {
         }
     }
 
+    /// 取记录涉及的页号
     pub fn page_id(&self) -> Option<PageId> {
         match self {
             LogRecord::Update { page_id, .. } | LogRecord::Compensate { page_id, .. } => Some(*page_id),
@@ -242,6 +194,7 @@ impl LogRecord {
         }
     }
 
+    /// 取上一条日志的 LSN
     pub fn prev_lsn(&self) -> Lsn {
         match self {
             LogRecord::Update { prev_lsn, .. } | LogRecord::Compensate { prev_lsn, .. } => *prev_lsn,
@@ -250,10 +203,7 @@ impl LogRecord {
     }
 }
 
-// ==================== CRC32（纯实现，无外部依赖） ====================
-
-/// 标准 CRC-32（IEEE 802.3，反射多项式 0xEDB88320）。
-/// 用于校验日志帧 body 的完整性：任何一位翻转都会导致校验值不同。
+/// 算标准 CRC-32 校验值
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
@@ -269,17 +219,18 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-// ==================== 序列化小工具 ====================
-
+/// 先写长度再写字节
 fn push_bytes(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
     buf.extend_from_slice(data);
 }
 
+/// 造一个截断错误
 fn eof(what: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("log record truncated: {}", what))
 }
 
+/// 读 1 字节
 fn read_u8(body: &[u8], pos: &mut usize) -> std::io::Result<u8> {
     if *pos + 1 > body.len() { return Err(eof("u8")); }
     let v = body[*pos];
@@ -287,6 +238,7 @@ fn read_u8(body: &[u8], pos: &mut usize) -> std::io::Result<u8> {
     Ok(v)
 }
 
+/// 读 2 字节
 fn read_u16(body: &[u8], pos: &mut usize) -> std::io::Result<u16> {
     if *pos + 2 > body.len() { return Err(eof("u16")); }
     let v = u16::from_le_bytes(body[*pos..*pos + 2].try_into().unwrap());
@@ -294,6 +246,7 @@ fn read_u16(body: &[u8], pos: &mut usize) -> std::io::Result<u16> {
     Ok(v)
 }
 
+/// 读 4 字节
 fn read_u32(body: &[u8], pos: &mut usize) -> std::io::Result<u32> {
     if *pos + 4 > body.len() { return Err(eof("u32")); }
     let v = u32::from_le_bytes(body[*pos..*pos + 4].try_into().unwrap());
@@ -301,6 +254,7 @@ fn read_u32(body: &[u8], pos: &mut usize) -> std::io::Result<u32> {
     Ok(v)
 }
 
+/// 读 8 字节
 fn read_u64(body: &[u8], pos: &mut usize) -> std::io::Result<u64> {
     if *pos + 8 > body.len() { return Err(eof("u64")); }
     let v = u64::from_le_bytes(body[*pos..*pos + 8].try_into().unwrap());
@@ -308,6 +262,7 @@ fn read_u64(body: &[u8], pos: &mut usize) -> std::io::Result<u64> {
     Ok(v)
 }
 
+/// 读长度前缀加内容
 fn read_bytes(body: &[u8], pos: &mut usize) -> std::io::Result<Vec<u8>> {
     let len = read_u32(body, pos)? as usize;
     if *pos + len > body.len() { return Err(eof("bytes")); }
@@ -320,6 +275,7 @@ fn read_bytes(body: &[u8], pos: &mut usize) -> std::io::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// 测试 Update 往返
     #[test]
     fn test_update_roundtrip() {
         let rec = LogRecord::Update {
@@ -333,6 +289,7 @@ mod tests {
         assert_eq!(restored, rec);
     }
 
+    /// 测试检查点往返
     #[test]
     fn test_checkpoint_roundtrip() {
         let rec = LogRecord::Checkpoint {
@@ -345,6 +302,7 @@ mod tests {
         assert_eq!(restored, rec);
     }
 
+    /// 测试帧长与 LSN 取值无关
     #[test]
     fn test_serialized_len_independent_of_lsn() {
         let rec = LogRecord::Update {
@@ -355,16 +313,17 @@ mod tests {
         assert_eq!(rec.serialized_len(), rec.serialize(123456789).len());
     }
 
+    /// 测试帧头 CRC 与 body 一致
     #[test]
     fn test_crc_field_matches_body() {
         let rec = LogRecord::Begin { txn_id: 1 };
         let frame = rec.serialize(21);
-        // 帧头里的 crc 应等于对 body 重算的 crc
         let stored_crc = u32::from_le_bytes(frame[CRC_FIELD_OFFSET..CRC_FIELD_OFFSET + 4].try_into().unwrap());
         let body = &frame[FRAME_HEADER_SIZE..];
         assert_eq!(stored_crc, crc32(body));
     }
 
+    /// 测试三个取值方法
     #[test]
     fn test_lifecycle_accessors() {
         let begin = LogRecord::Begin { txn_id: 3 };

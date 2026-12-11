@@ -1,4 +1,3 @@
-// src/server/mod.rs
 use std::io::{self, Write};
 
 use crate::database::DbRegistry;
@@ -8,8 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-
-/// 启动 TCP 服务器（阻塞，永不返回）
+/// 监听地址并为每条连接起线程
 pub fn run_server(reg: DbRegistry, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     println!("MiniDB listening on {}", listener.local_addr()?);
@@ -32,7 +30,7 @@ pub fn run_server(reg: DbRegistry, addr: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 一条连接 = 一个 Session（事务状态跟着连接走，不跨连接共享）
+/// 处理一条连接的请求应答循环
 fn handle_client(stream: TcpStream, reg: Arc<Mutex<DbRegistry>>) -> std::io::Result<()> {
     let peer = stream
         .peer_addr()
@@ -40,7 +38,6 @@ fn handle_client(stream: TcpStream, reg: Arc<Mutex<DbRegistry>>) -> std::io::Res
         .unwrap_or_else(|_| "?".to_string());
     println!("[+] client connected: {}", peer);
 
-    // 必须在 stream 被 move 进 BufReader 之前取对端地址
     let peer_is_local = stream.peer_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
@@ -55,19 +52,15 @@ fn handle_client(stream: TcpStream, reg: Arc<Mutex<DbRegistry>>) -> std::io::Res
         let sql = line.trim();
 
         if sql.is_empty() {
-            // 协议约定：每个请求都必须有响应。空语句回 OK 0，否则客户端
-            // （GUI 里空编辑器点"执行"）会永久阻塞，等一个不会来的回复。
             let _ = writer.write_all(b"OK 0\n");
             let _ = writer.flush();
             continue;
         }
         if sql.eq_ignore_ascii_case("quit") {
-            // 每个请求都要有响应，quit 也不例外
             let _ = writer.write_all(b"OK 0\n");
             let _ = writer.flush();
             break;
         }
-        // 锁只包住"执行"，不包住 socket IO（读和写都在锁外）
         let response = {
             let mut guard = reg.lock().unwrap();
 
@@ -77,8 +70,6 @@ fn handle_client(stream: TcpStream, reg: Arc<Mutex<DbRegistry>>) -> std::io::Res
                 Err(e) => Err(e),
             };
 
-            // 延迟动作：上面那个 &mut Database 到这里已经归还，guard 可以再借一次。
-            // 这就是 DROP DATABASE 不能写在 execute 里的原因 —— 那边借不到 registry。
             let outcome = match outcome {
                 Ok(text) => match session.pending_drop_db.take() {
                     Some(name) => guard.drop_db(&name).map(|_| text),
@@ -98,10 +89,8 @@ fn handle_client(stream: TcpStream, reg: Arc<Mutex<DbRegistry>>) -> std::io::Res
         writer.flush()?;
     }
 
-    // 连接断开时，未提交事务必须回滚，否则脏数据会留给其他连接
     if session.txn_id.is_some() {
         let mut guard = reg.lock().unwrap();
-        // 事务属于「当时那个库」：USE 已经禁止在事务中执行，所以 current_db 就是事务所在的库
         if let Ok((db, accounts)) = guard.resolve(session.current_db.as_deref()) {
             let _ = run_sql("ROLLBACK", db, accounts, &mut session);
         }
@@ -111,11 +100,8 @@ fn handle_client(stream: TcpStream, reg: Arc<Mutex<DbRegistry>>) -> std::io::Res
     println!("[-] client disconnected: {}", peer);
     Ok(())
 }
-// ===================== 4.1 协议编码 =====================
 
-/// 转义单个值，防止 TAB/换行破坏协议
-///
-/// 单次遍历完成，天然避免"先转 TAB 再转反斜杠"导致双重转义的问题。
+/// 把值转成转义后的文本
 fn escape_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -130,16 +116,9 @@ fn escape_value(s: &str) -> String {
     out
 }
 
-/// 协议里 NULL 的写法：跟 MySQL 的 LOAD DATA 习惯一致，用反斜杠 + N 两个字符表示。
-/// 为什么不能直接写 "NULL" 四个字母：那一列就分不清是字符串 'NULL' 还是真的没值。
-/// 字面上的字符串（反斜杠 N）经过 escape_value 会变成双反斜杠 + N，所以两者不会撞车。
 pub const NULL_TOKEN: &str = "\\N";
 
-/// 把执行结果编码成协议文本（不含最后那个换行，由发送方补）
-///
-/// Ok            → "OK 0"
-/// Affected(n)   → "OK n"
-/// Rows{c,r}     → "ROWS <列数> <行数>\n<表头>\n<每行>\nEND"
+/// 把结果集序列化成协议文本
 pub fn format_result(rs: &ResultSet) -> String {
     match rs {
         ResultSet::Ok => "OK 0".to_string(),
@@ -170,8 +149,7 @@ pub fn format_result(rs: &ResultSet) -> String {
     }
 }
 
-// ===================== 4.2 人类可读格式 =====================
-
+/// 右侧补空格对齐列宽
 fn pad_right(s: &str, width: usize) -> String {
     let n = s.chars().count();
     if n >= width {
@@ -181,12 +159,12 @@ fn pad_right(s: &str, width: usize) -> String {
     }
 }
 
-/// 终端显示用的单元格：NULL 就写 NULL，不写空
+/// 把输出格转成显示文本
 fn display_cell(cell: &Option<String>) -> String {
     cell.clone().unwrap_or_else(|| "NULL".to_string())
 }
 
-/// 给终端看的对齐表格（REPL 专用，不是协议格式）
+/// 把结果集排成对齐的表格
 pub fn format_for_human(rs: &ResultSet) -> String {
     match rs {
         ResultSet::Ok => "OK".to_string(),
@@ -196,7 +174,6 @@ pub fn format_for_human(rs: &ResultSet) -> String {
                 return format!("(0 rows)\n{}", columns.join(" | "));
             }
 
-            // 给人看时 NULL 就写成 NULL（宽度和对齐都按这个字符串算）
             let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
             for row in rows {
                 for (i, cell) in row.iter().enumerate() {
@@ -236,9 +213,7 @@ pub fn format_for_human(rs: &ResultSet) -> String {
     }
 }
 
-// ===================== 4.2 REPL =====================
-
-/// 本地交互式终端：读一行 SQL → 执行 → 打印
+/// 跑命令行交互循环
 pub fn run_repl(reg: &mut DbRegistry) {
     let mut session = Session::new();
     let stdin = io::stdin();
@@ -251,7 +226,7 @@ pub fn run_repl(reg: &mut DbRegistry) {
 
         let mut line = String::new();
         match stdin.read_line(&mut line) {
-            Ok(0) => break,          // EOF (Ctrl+Z / Ctrl+D)
+            Ok(0) => break,
             Ok(_) => {}
             Err(e) => {
                 println!("read error: {}", e);
@@ -272,9 +247,6 @@ pub fn run_repl(reg: &mut DbRegistry) {
             Err(e) => Err(e),
         };
 
-        // 与 TCP 路径同一套延迟动作：resolve 借出的 &mut Database 必须先归还，
-        // 否则 reg.drop_db &mut self 会撞 E0499。少了这段，REPL 里 DROP DATABASE
-        // 会打印 OK 但一个文件都不删。
         let outcome = match outcome {
             Ok(rs) => match session.pending_drop_db.take() {
                 Some(name) => reg.drop_db(&name).map(|_| rs),
@@ -322,12 +294,11 @@ mod tests {
             columns: vec!["id".into(), "name".into()],
             rows: vec![
                 vec![Some("1".into()), None],
-                vec![Some("2".into()), Some("NULL".into())],   // 字面字符串 "NULL"
-                vec![Some("3".into()), Some("\\N".into())],    // 字面字符串 "\N"
+                vec![Some("2".into()), Some("NULL".into())],
+                vec![Some("3".into()), Some("\\N".into())],
             ],
         };
         let out = format_result(&rs);
-        // 真 NULL → \N；字符串 NULL → NULL；字符串 \N → \\N，三者互不混淆
         assert_eq!(out, "ROWS 2 3\nid\tname\n1\t\\N\n2\tNULL\n3\t\\\\N\nEND");
     }
 

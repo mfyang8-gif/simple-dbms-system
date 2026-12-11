@@ -1,35 +1,3 @@
-// src/storage/buffer_pool.rs
-//
-// 【模块职责】
-// 在内存中缓存磁盘页，减少物理 IO 次数。
-//
-// 【并发设计】
-// 每个 Page 用 Arc<RwLock<Page>> 包装，实现页级读写锁。
-// BufferPool 自身所有方法均为 &self，可被多线程共享（需 Arc<BufferPool>）。
-//
-// 【WAL 集成】
-// BufferPool 是内存页落盘的唯一咽喉（flush / evict 两条路径）。
-// 因此"日志先行"铁律在此强制：脏页写盘前，必须先 flush_to(pageLSN)。
-//
-// 【淘汰策略 — LRU（哈希表 + 双向链表）】
-//
-// 结构就是教科书那套：
-//   map   : 页号 → 槽号        （O(1) 判断"在不在池里"）
-//   链表  : 槽号之间用 prev/next 串起来，head = 最近访问，tail = 最久访问
-//
-// 命中：把该槽从链表里摘下、挂到 head（O(1)，只改 4 个指针）
-// 淘汰：直接取 tail（O(1)），tail 被钉住才往前挪
-//
-// 为什么不用 std::collections::LinkedList：它只提供两端 push/pop，
-// 没有"把中间某个节点移到头部"的能力，而 LRU 每次命中都要做这件事。
-// 所以这里用「Vec<Option<Slot>> + usize 索引」自己串链表（arena 式）：
-// 不用 unsafe、不用 Rc/RefCell、不多加第三方依赖，同时保留 O(1)。
-//
-// 为什么不用 Clock：本引擎服务端是 `Arc<Mutex<DbRegistry>>` 全局串行，
-// 同一时刻只有一条 SQL 在跑，缓冲池不存在并发访问。Clock 的"二次机会"
-// 依赖"扫描期间有人把引用位重新置 1"，单线程下这个前提不成立，实际行为
-// 退化成 FIFO（扫描一圈清位全是白扫）。
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -39,37 +7,25 @@ use crate::storage::disk_manager::DiskManager;
 use crate::storage::page::Page;
 use crate::storage::page_header::PageHeader;
 
-/// 被 Arc<RwLock> 包装的页引用类型
 pub type SharedPage = Arc<RwLock<Page>>;
 
-/// 链表节点：一个节点 = 缓冲池里的一个槽位
 struct Slot {
     page_id: u32,
     page: SharedPage,
-    /// 前一个节点（更久没访问的方向，朝 tail 走）
     prev: Option<usize>,
-    /// 后一个节点（更近访问的方向，朝 head 走）
     next: Option<usize>,
 }
 
-/// LRU 索引：哈希表定位 + 双向链表排序
-///
-/// 所有字段放在同一个 Mutex 里，是为了让「摘链 → 改表 → 挂头」这一串
-/// 指针操作原子完成。拆成多个锁就会留下"链表说它在，map 说它不在"的中间态。
 struct LruIndex {
-    /// 页号 → 槽号
     map: HashMap<u32, usize>,
-    /// 槽位池：下标就是槽号，None 表示该槽目前空着（可被复用）
     slots: Vec<Option<Slot>>,
-    /// 空闲槽号，装入时优先复用，避免 slots 无限增长
     free: Vec<usize>,
-    /// 链表头：最近刚被访问过的槽
     head: Option<usize>,
-    /// 链表尾：最久没被访问过的槽——淘汰就从这里拿
     tail: Option<usize>,
 }
 
 impl LruIndex {
+    /// 建一个空索引
     fn new() -> Self {
         Self {
             map: HashMap::new(),
@@ -80,13 +36,14 @@ impl LruIndex {
         }
     }
 
+    /// 取指定槽位
     fn slot(&self, idx: usize) -> &Slot {
         self.slots[idx]
             .as_ref()
             .expect("LRU 索引不一致：map 指向了一个空槽")
     }
 
-    /// 只把节点从链表里摘下来，槽位和 map 都不动
+    /// 把节点从链表摘下
     fn unlink(&mut self, idx: usize) {
         let (prev, next) = {
             let s = self.slot(idx);
@@ -94,15 +51,15 @@ impl LruIndex {
         };
         match prev {
             Some(p) => self.slots[p].as_mut().unwrap().next = next,
-            None => self.head = next, // 它本来就是 head
+            None => self.head = next,
         }
         match next {
             Some(n) => self.slots[n].as_mut().unwrap().prev = prev,
-            None => self.tail = prev, // 它本来就是 tail
+            None => self.tail = prev,
         }
     }
 
-    /// 把已在池中的节点挂到链表头（节点必须已从链上摘下）
+    /// 节点挂到链表头
     fn push_front(&mut self, idx: usize) {
         let old_head = self.head;
         {
@@ -112,21 +69,21 @@ impl LruIndex {
         }
         match old_head {
             Some(h) => self.slots[h].as_mut().unwrap().prev = Some(idx),
-            None => self.tail = Some(idx), // 原来是空链，新节点同时也是 tail
+            None => self.tail = Some(idx),
         }
         self.head = Some(idx);
     }
 
-    /// 命中时调用：把该槽挪到链表头，表示"刚刚用过"
+    /// 命中后挪到链表头
     fn touch(&mut self, idx: usize) {
         if self.head == Some(idx) {
-            return; // 已经在最前面，省掉 4 次指针改动
+            return;
         }
         self.unlink(idx);
         self.push_front(idx);
     }
 
-    /// 装入一个新页：占一个空槽（优先复用 free），挂到链表头
+    /// 装入新页并挂头
     fn insert_front(&mut self, page_id: u32, page: SharedPage) -> usize {
         let idx = match self.free.pop() {
             Some(i) => i,
@@ -146,7 +103,7 @@ impl LruIndex {
         idx
     }
 
-    /// 把节点彻底请出池子：摘链 + 清 map + 回收槽号，返回它的页引用
+    /// 摘链并回收槽位
     fn remove(&mut self, idx: usize) -> SharedPage {
         self.unlink(idx);
         let slot = self.slots[idx]
@@ -157,20 +114,19 @@ impl LruIndex {
         slot.page
     }
 
-    ///从链表尾往前找第一个"没被外部持有"的槽，摘下并返回（页号, 页）
+    /// 从尾部找一个可淘汰的页
     fn pop_lru_victim(&mut self) -> std::io::Result<(u32, SharedPage)> {
         let mut cur = self.tail;
         while let Some(idx) = cur {
             let (prev, page_id, unpinned) = {
                 let s = self.slot(idx);
-                // 基线=1：Arc 只存在槽里一份；大于 1 说明调用方正拿着这页
                 (s.prev, s.page_id, Arc::strong_count(&s.page) == 1)
             };
             if unpinned {
                 let page = self.remove(idx);
                 return Ok((page_id, page));
             }
-            cur = prev; // 正在被用，往更新的一头挪一格继续找
+            cur = prev;
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::Other,
@@ -178,7 +134,7 @@ impl LruIndex {
         ))
     }
 
-    /// 按链表从头到尾列出页号（测试用，也是这个结构最大的好处：顺序可读）
+    /// 按访问顺序列出页号
     #[cfg(test)]
     fn order(&self) -> Vec<u32> {
         let mut out = Vec::new();
@@ -192,19 +148,15 @@ impl LruIndex {
     }
 }
 
-/// 缓冲池：管理内存中的页缓存（线程安全，固定大小，LRU 淘汰）
 pub struct BufferPool {
-    /// 页号 ↔ 槽号的索引，以及 LRU 链表。所有指针改动都在这把锁里完成。
     lru: Mutex<LruIndex>,
     disk_manager: Mutex<DiskManager>,
-    /// WAL 日志管理器：脏页落盘前强制"日志先行"
     log_manager: Arc<LogManager>,
-    /// 串行化「淘汰 → 读盘 → 装入」。这一整段中间池子少一页，
-    /// 让第二个装入者同时跑就会重复淘汰、重复读同一个页。
     load_lock: Mutex<()>,
 }
 
 impl BufferPool {
+    /// 新建缓冲池
     pub fn new(disk_manager: DiskManager, log_manager: Arc<LogManager>) -> Self {
         Self {
             lru: Mutex::new(LruIndex::new()),
@@ -214,15 +166,12 @@ impl BufferPool {
         }
     }
 
-    /// 暴露日志管理器，供上层（Table/page_ops）构造 WalContext 写日志
+    /// 暴露日志管理器
     pub fn log_manager(&self) -> &Arc<LogManager> {
         &self.log_manager
     }
 
-    /// 获取指定页的共享引用（线程安全）
-    ///
-    /// 命中：把该页挪到链表头，返回 Arc clone（O(1)）
-    /// 未命中：淘汰 tail → 读盘 → 挂到链表头
+    /// 取页，未命中则读盘
     pub fn fetch_page(&self, page_id: u32) -> std::io::Result<SharedPage> {
         {
             let mut lru = self.lru.lock().unwrap();
@@ -240,7 +189,7 @@ impl BufferPool {
         Ok(Arc::clone(&lru.slot(idx).page))
     }
 
-    /// 将所有脏页刷回磁盘（落盘前强制日志先行）
+    /// 把所有脏页刷盘
     pub fn flush(&self) -> std::io::Result<()> {
         let lru = self.lru.lock().unwrap();
         let mut dm = self.disk_manager.lock().unwrap();
@@ -255,23 +204,17 @@ impl BufferPool {
         Ok(())
     }
 
-    /// 从磁盘加载指定页到缓存
-    ///
-    /// 三段，IO 全部放在 lru 锁之外：
-    ///   ① 淘汰：持锁从链表尾摘一个牺牲页，随即放锁
-    ///   ② 落盘旧页 + 读入新页：不持 lru 锁，只持 load_lock
-    ///   ③ 装入：持锁挂到链表头
+    /// 淘汰旧页后读入新页
     fn load_page_from_disk(&self, page_id: u32) -> std::io::Result<()> {
         let _loading = self.load_lock.lock().unwrap();
 
         {
             let lru = self.lru.lock().unwrap();
             if lru.map.contains_key(&page_id) {
-                return Ok(()); // 排队等 load_lock 期间别人已经装进来了
+                return Ok(());
             }
         }
 
-        // ① 池满则先摘一个牺牲页出来（摘完它就不在池里了）
         let victim = {
             let mut lru = self.lru.lock().unwrap();
             if lru.map.len() >= BUFFER_POOL_SIZE {
@@ -281,7 +224,6 @@ impl BufferPool {
             }
         };
 
-        // ② 牺牲页若是脏的，先保日志、再写盘
         if let Some((_, old)) = victim {
             let mut page = old.write().unwrap();
             if page.is_dirty {
@@ -298,18 +240,15 @@ impl BufferPool {
             dm.read_page(page_id, &mut page.data)?;
         }
 
-        // ③ 挂到链表头
         let mut lru = self.lru.lock().unwrap();
         if lru.map.contains_key(&page_id) {
-            return Ok(()); // 理论到不了这里：load_lock 已串行化
+            return Ok(());
         }
         lru.insert_front(page_id, Arc::new(RwLock::new(page)));
         Ok(())
     }
 
-    /// WAL 检查：若该页 pageLSN 是日志分配过的（<= curr_lsn），
-    /// 则强制把日志 fsync 到 pageLSN，满足"日志先行"。
-    /// 对未记日志的页（pageLSN=0）或非 Slotted 页（Page0/Page1 的 [8..16) 垃圾值 > curr_lsn）安全跳过。
+    /// 写盘前先把日志刷到 pageLSN
     fn wal_flush_before_write(&self, page: &Page) -> std::io::Result<()> {
         let page_lsn = PageHeader::read_page_lsn(page);
         if page_lsn <= self.log_manager.curr_lsn() {
@@ -324,7 +263,7 @@ mod tests {
     use super::*;
     use crate::recovery::log_manager::LogManager;
 
-    /// 每个测试独占一组文件：测试默认并行跑，共用一个文件名会互相删
+    /// 建一组独立文件的测试池
     fn setup(tag: &str) -> BufferPool {
         let db_path = format!("./data/test_bp_{}.db", tag);
         let log_path = format!("./data/test_bp_{}.log", tag);
@@ -344,8 +283,7 @@ mod tests {
         BufferPool::new(dm, lm)
     }
 
-    /// 填满缓冲池：页号 0..64 依次装入。
-    /// 链表顺序（head→tail）就是 63,62,...,1,0，页 0 在尾部最古老。
+    /// 把池装满
     fn fill(bp: &BufferPool) {
         for pid in 0..BUFFER_POOL_SIZE as u32 {
             drop(bp.fetch_page(pid).unwrap());
@@ -353,20 +291,22 @@ mod tests {
         assert_eq!(bp.lru.lock().unwrap().map.len(), BUFFER_POOL_SIZE);
     }
 
+    /// 判断池里是否有该页
     fn has_page(bp: &BufferPool, pid: u32) -> bool {
         bp.lru.lock().unwrap().map.contains_key(&pid)
     }
 
+    /// 返回池中页数
     fn pool_len(bp: &BufferPool) -> usize {
         bp.lru.lock().unwrap().map.len()
     }
 
-    /// 链表顺序（head → tail）：越靠前越近被访问
+    /// 返回链表访问顺序
     fn order(bp: &BufferPool) -> Vec<u32> {
         bp.lru.lock().unwrap().order()
     }
 
-    /// 命中路径必须把页挪到链表头——这是 LRU 的立身之本
+    /// 测试命中会把页移到表头
     #[test]
     fn test_hit_moves_page_to_head() {
         let bp = setup("head_move");
@@ -382,14 +322,12 @@ mod tests {
         assert_eq!(pool_len(&bp), BUFFER_POOL_SIZE, "命中不该改变池的大小");
     }
 
-    /// 核心用例：刚被访问过的页不能被淘汰，哪怕它是最早装进来的。
-    /// 这正是 FIFO 做不到、LRU 能做到的那一步。
+    /// 测试近期用过的页不被淘汰
     #[test]
     fn test_lru_keeps_recently_used_page() {
         let bp = setup("lru_keep");
         fill(&bp);
 
-        // 页 0 是最早装入的（FIFO 下第一个死），现在访问它一次
         drop(bp.fetch_page(0).unwrap());
 
         drop(bp.fetch_page(64).unwrap());
@@ -400,7 +338,7 @@ mod tests {
         assert_eq!(pool_len(&bp), BUFFER_POOL_SIZE);
     }
 
-    /// 没人复用时按装入先后淘汰（这时 LRU 和 FIFO 表现一致，是同一件事）
+    /// 测试无复用时按装入顺序淘汰
     #[test]
     fn test_lru_evicts_in_load_order_without_reuse() {
         let bp = setup("lru_order");
@@ -414,14 +352,12 @@ mod tests {
         assert_eq!(pool_len(&bp), BUFFER_POOL_SIZE);
     }
 
-    /// 被钉住的页（外部正持有）跳过：淘汰不能只砍链表尾，得往回找
+    /// 测试被钉住的页会被跳过
     #[test]
     fn test_pinned_page_is_skipped() {
         let bp = setup("pinned");
         fill(&bp);
 
-        // 先 pin 住页 0（这会把它挪到 head），再把 1..63 逐个访问一遍，
-        // 于是 0 重新被压回链表尾——现在"最久没访问"和"被钉住"同时落在它身上
         let pinned = bp.fetch_page(0).unwrap();
         for pid in 1..BUFFER_POOL_SIZE as u32 {
             drop(bp.fetch_page(pid).unwrap());
@@ -437,23 +373,22 @@ mod tests {
         drop(pinned);
     }
 
-    /// 单线程下的正面证据：热点页每轮都被访问，200 轮装入后仍然在池里。
-    /// 这个测试不需要任何并发，直接对应我们引擎的实际运行方式。
+    /// 测试热点页扛住 200 轮淘汰
     #[test]
     fn test_hot_page_survives_200_evictions() {
         let bp = setup("hot_single_thread");
         fill(&bp);
 
         for i in 0..200u32 {
-            drop(bp.fetch_page(0).unwrap()); // 每轮先摸一下热点页
-            drop(bp.fetch_page(64 + i).unwrap()); // 再装入一个新页，挤掉一个冷页
+            drop(bp.fetch_page(0).unwrap());
+            drop(bp.fetch_page(64 + i).unwrap());
             assert!(has_page(&bp, 0), "第 {} 轮时热点页 0 被淘汰了", i);
         }
 
         assert_eq!(pool_len(&bp), BUFFER_POOL_SIZE);
     }
 
-    /// 槽位不会随装入次数无限增长：淘汰出来的槽必须被复用
+    /// 测试槽位数组不会一直增长
     #[test]
     fn test_slot_array_does_not_grow() {
         let bp = setup("slot_reuse");

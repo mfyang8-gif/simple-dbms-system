@@ -1,78 +1,47 @@
-// src/row/mod.rs
-//
-// 【模块职责】
-// 按列类型自动序列化/反序列化一行数据。
-// 类比 Java：相当于一个 TypedRow / TypedTuple，提供 put_int/get_int、put_varchar/get_varchar。
-//
-// 【行内序列化格式】
-//   [bitmap_len: u8][null bitmap: bitmap_len 字节][列 0 值][列 1 值]...
-//
-//   null bitmap：第 i 列是否为 NULL 占 1 个 bit（低位优先），bitmap_len = ceil(列数 / 8)。
-//   NULL 列在值区**不占任何字节**——这就是 bitmap 比"每个值加一个 flag 字节"省空间的原因。
-//   bitmap_len 单独存一个字节放在最前面，让行自己说清头部多长，
-//   读取方不必先拿到 schema 就能跳过位图（cursor_with_cols 还会顺带校验列数是否匹配）。
-//
-//   INT     → u32 小端序，固定 4 字节
-//   VARCHAR → 1 字节长度前缀 (u8, max 255) + UTF-8 字节
-//
-// 【为什么必须留 bitmap】
-// VARCHAR 的空串 "" 编码成 [00]，跟"这一列没值"长得一模一样；INT 也没有哪个字节能表示"没值"。
-// 靠哨兵值区分是耍流氓（i32::MIN 是合法数字），只能用行外的元数据描述 NULL。
-//
-// 【使用方式】
-//   写入：RowBuilder::new().put_int(1).put_null().put_varchar("Alice").build() → Row
-//   存储：row.to_record() → Record（可直接交给 Table::insert）
-//   读取：Row::from_record(&record) → Row
-//   取出：let mut c = row.cursor_with_cols(3)?; c.get_int_opt()?; c.get_varchar_opt()?;
-
 use crate::record::Record;
 
-/// VARCHAR 单值最大字节数（u8 长度前缀限制）
 pub const MAX_VARCHAR_LEN: usize = 255;
 
-/// null bitmap 里一列占 1 bit，8 列占 1 字节
+/// 算位图占几个字节
 #[inline]
 pub fn null_bitmap_len(col_count: usize) -> usize {
     col_count.div_ceil(8)
 }
 
-// ==================== Row ====================
-
-/// 按列类型序列化的一行数据
 #[derive(Debug, Clone)]
 pub struct Row {
     data: Vec<u8>,
 }
 
 impl Row {
-    /// 从原始字节创建 Row（通常用于反序列化场景）
+    /// 用原始字节建行
     pub fn from_bytes(data: Vec<u8>) -> Self {
         Self { data }
     }
 
-    /// 获取内部原始字节
+    /// 取行的原始字节
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
-    /// 转为 Record，可直接存入存储引擎
+    /// 转成可入库的记录
     pub fn to_record(&self) -> std::io::Result<Record> {
         Record::new(self.data.clone())
     }
 
-    /// 从 Record 还原为 Row
+    /// 从记录还原成行
     pub fn from_record(record: &Record) -> Self {
         Self {
             data: record.data().to_vec(),
         }
     }
 
-    /// 行内 null bitmap 的字节数（不含最前面的长度字节）
+    /// 返回位图字节数
     pub fn bitmap_len(&self) -> usize {
         self.data.first().copied().unwrap_or(0) as usize
     }
 
-    /// 第 col 列是否为 NULL。位图里没有这一列（列数超出）时按"非 NULL"处理。
+    /// 第 col 列是否为空
     pub fn is_null(&self, col: usize) -> bool {
         let bitmap_len = self.bitmap_len();
         if bitmap_len == 0 {
@@ -85,7 +54,7 @@ impl Row {
         (self.data[byte_index] >> (col % 8)) & 1 == 1
     }
 
-    /// 创建读取游标，自动跳过 null bitmap
+    /// 建读取游标
     pub fn cursor(&self) -> RowCursor<'_> {
         let bitmap_len = self.bitmap_len();
         RowCursor {
@@ -96,9 +65,7 @@ impl Row {
         }
     }
 
-    /// 带 schema 校验的游标：位图长度必须等于 ceil(列数/8)。
-    /// 老的 db.db（无位图格式）第一字节是列值本身，长度几乎不可能对上，
-    /// 于是在这里**大声报错**，而不是把值字节当位图静默读出一堆垃圾。
+    /// 建游标并校验列数
     pub fn cursor_with_cols(&self, col_count: usize) -> std::io::Result<RowCursor<'_>> {
         let expected = null_bitmap_len(col_count);
         let actual = self.bitmap_len();
@@ -116,49 +83,30 @@ impl Row {
     }
 }
 
-// ==================== RowBuilder ====================
-
-/// 行数据构建器：按列顺序逐列写入值
-///
-/// 每写一列就往 `nulls` 里记一个 flag，`build()` 时统一编码成 bitmap，
-/// 这样 `new()` 不需要提前知道列数（老调用方一行都不用改）。
-///
-/// # Example
-/// ```ignore
-/// let row = RowBuilder::new()
-///     .put_int(42)
-///     .put_null()                  // 第二列是 NULL，不占值区字节
-///     .put_varchar("Alice").unwrap()
-///     .build();
-/// assert!(row.is_null(1));
-/// ```
 pub struct RowBuilder {
     values: Vec<u8>,
-    /// 每列一个 flag：true = 该列为 NULL
     nulls: Vec<bool>,
 }
 
 impl RowBuilder {
+    /// 建空构建器
     pub fn new() -> Self {
         Self { values: Vec::new(), nulls: Vec::new() }
     }
 
-    /// 已写入的列数（含 NULL 列）
+    /// 已写入的列数
     pub fn col_count(&self) -> usize {
         self.nulls.len()
     }
 
-    /// 写入一个 INT 列（u32 小端序，4 字节）
+    /// 写一个 INT 列
     pub fn put_int(mut self, value: u32) -> Self {
         self.values.extend_from_slice(&value.to_le_bytes());
         self.nulls.push(false);
         self
     }
 
-    /// 写入一个 VARCHAR 列（1 字节长度 + UTF-8 字节）
-    ///
-    /// # Errors
-    /// 当字符串字节长度超过 255 时返回错误
+    /// 写一个字符串列
     pub fn put_varchar(mut self, value: &str) -> std::io::Result<Self> {
         let bytes = value.as_bytes();
         if bytes.len() > MAX_VARCHAR_LEN {
@@ -177,19 +125,19 @@ impl RowBuilder {
         Ok(self)
     }
 
-    /// 写入一个 NULL 列：只在位图里点一个 bit，值区一个字节都不写
+    /// 写一个空列
     pub fn put_null(mut self) -> Self {
         self.nulls.push(true);
         self
     }
 
-    /// 完成构建，返回 Row（头部拼上 [bitmap_len][bitmap]）
+    /// 拼成一行字节
     pub fn build(self) -> Row {
         let bitmap_len = null_bitmap_len(self.nulls.len());
         let mut data = Vec::with_capacity(1 + bitmap_len + self.values.len());
 
         data.push(bitmap_len as u8);
-        data.resize(1 + bitmap_len, 0); // 位图初始化为全 0（全都非 NULL）
+        data.resize(1 + bitmap_len, 0);
 
         for (i, is_null) in self.nulls.iter().enumerate() {
             if *is_null {
@@ -202,23 +150,16 @@ impl RowBuilder {
     }
 }
 
-// ==================== RowCursor ====================
-
-/// 行数据读取游标：按列顺序逐列读取值
-///
-/// 必须按照写入时的列顺序和类型依次读取，否则解析结果错误。
-/// 每个 get_* 都会把列下标前进 1；NULL 列不消耗值区字节。
 #[derive(Debug)]
 pub struct RowCursor<'a> {
     data: &'a [u8],
     pos: usize,
-    /// 当前正在读第几列（用于查位图）
     col: usize,
     bitmap_len: usize,
 }
 
 impl<'a> RowCursor<'a> {
-    /// 当前列是否为 NULL（不移动游标）
+    /// 当前列是否为空
     pub fn is_null(&self) -> bool {
         if self.bitmap_len == 0 {
             return false;
@@ -230,12 +171,12 @@ impl<'a> RowCursor<'a> {
         (self.data[byte_index] >> (self.col % 8)) & 1 == 1
     }
 
-    /// 当前列下标
+    /// 当前列号
     pub fn col_index(&self) -> usize {
         self.col
     }
 
-    /// 读取一个 INT 列。若该列是 NULL 则报错——想安全读请用 `get_int_opt`。
+    /// 读 INT，为空则报错
     pub fn get_int(&mut self) -> std::io::Result<u32> {
         self.get_int_opt()?.ok_or_else(|| std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -243,7 +184,7 @@ impl<'a> RowCursor<'a> {
         ))
     }
 
-    /// 读取一个 INT 列，NULL 返回 None
+    /// 读 INT，为空返回 None
     pub fn get_int_opt(&mut self) -> std::io::Result<Option<u32>> {
         let col = self.col;
         self.col += 1;
@@ -265,7 +206,7 @@ impl<'a> RowCursor<'a> {
         Ok(Some(value))
     }
 
-    /// 读取一个 VARCHAR 列。若该列是 NULL 则报错——想安全读请用 `get_varchar_opt`。
+    /// 读字符串，为空则报错
     pub fn get_varchar(&mut self) -> std::io::Result<&'a str> {
         self.get_varchar_opt()?.ok_or_else(|| std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -273,7 +214,7 @@ impl<'a> RowCursor<'a> {
         ))
     }
 
-    /// 读取一个 VARCHAR 列，NULL 返回 None
+    /// 读字符串，为空返回 None
     pub fn get_varchar_opt(&mut self) -> std::io::Result<Option<&'a str>> {
         let col = self.col;
         self.col += 1;
@@ -307,8 +248,7 @@ impl<'a> RowCursor<'a> {
         Ok(Some(s))
     }
 
-    /// 判断"刚取走的那一列"是否为 NULL。
-    /// get_* 已经先把 col 自增过，所以这里查的是 col - 1。
+    /// 判断刚取走的那列是否为空
     fn is_null_before(&self) -> bool {
         let target = self.col - 1;
         if self.bitmap_len == 0 {
@@ -321,7 +261,7 @@ impl<'a> RowCursor<'a> {
         (self.data[byte_index] >> (target % 8)) & 1 == 1
     }
 
-    /// 是否已读完所有数据
+    /// 是否读完
     pub fn is_eof(&self) -> bool {
         self.pos >= self.data.len()
     }
@@ -333,6 +273,7 @@ impl<'a> RowCursor<'a> {
 }
 
 impl std::fmt::Display for Row {
+    /// 显示成字节数
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Row({} bytes)", self.data.len())
     }
@@ -342,6 +283,7 @@ impl std::fmt::Display for Row {
 mod tests {
     use super::*;
 
+    /// 测试 INT 往返
     #[test]
     fn test_int_roundtrip() {
         let row = RowBuilder::new().put_int(42).build();
@@ -350,6 +292,7 @@ mod tests {
         assert!(cursor.is_eof());
     }
 
+    /// 测试字符串往返
     #[test]
     fn test_varchar_roundtrip() {
         let row = RowBuilder::new().put_varchar("Hello").unwrap().build();
@@ -358,6 +301,7 @@ mod tests {
         assert!(cursor.is_eof());
     }
 
+    /// 测试空串往返
     #[test]
     fn test_empty_varchar() {
         let row = RowBuilder::new().put_varchar("").unwrap().build();
@@ -366,6 +310,7 @@ mod tests {
         assert!(cursor.is_eof());
     }
 
+    /// 测试多列往返
     #[test]
     fn test_multi_column_roundtrip() {
         let row = RowBuilder::new()
@@ -383,6 +328,7 @@ mod tests {
         assert!(cursor.is_eof());
     }
 
+    /// 测试经记录再读回
     #[test]
     fn test_record_roundtrip() {
         let row = RowBuilder::new()
@@ -398,6 +344,7 @@ mod tests {
         assert_eq!(cursor.get_varchar().unwrap(), "test");
     }
 
+    /// 测试超长字符串被拒
     #[test]
     fn test_varchar_too_long() {
         let long_str = "a".repeat(MAX_VARCHAR_LEN + 1);
@@ -405,6 +352,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// 测试最长字符串
     #[test]
     fn test_max_varchar() {
         let max_str = "x".repeat(MAX_VARCHAR_LEN);
@@ -413,14 +361,15 @@ mod tests {
         assert_eq!(cursor.get_varchar().unwrap(), max_str.as_str());
     }
 
+    /// 测试字节不足报错
     #[test]
     fn test_cursor_underflow_int() {
         let row = RowBuilder::new().put_varchar("hi").unwrap().build();
         let mut cursor = row.cursor();
-        // 值区只有 3 字节（1B 长度 + 2B "hi"），不够读 INT（需要 4B）
         assert!(cursor.get_int().is_err());
     }
 
+    /// 测试中文往返
     #[test]
     fn test_chinese_varchar() {
         let row = RowBuilder::new()
@@ -436,6 +385,7 @@ mod tests {
         assert!(cursor.is_eof());
     }
 
+    /// 测试连续多个 INT
     #[test]
     fn test_multiple_ints() {
         let row = RowBuilder::new()
@@ -451,29 +401,26 @@ mod tests {
         assert!(cursor.is_eof());
     }
 
+    /// 测试字节级格式
     #[test]
     fn test_serialization_format() {
-        // 验证字节级格式：2 列 → 位图 1 字节，两列都非 NULL
         let row = RowBuilder::new()
             .put_int(1)
             .put_varchar("AB").unwrap()
             .build();
         let data = row.data();
 
-        // [bitmap_len=1][bitmap=0x00]
         assert_eq!(data[0], 1);
         assert_eq!(data[1], 0x00);
-        // INT(1) = [01, 00, 00, 00]（小端序）
         assert_eq!(&data[2..6], &[0x01, 0x00, 0x00, 0x00]);
-        // VARCHAR("AB") = [02, 0x41, 0x42]（长度 2 + 'A' + 'B'）
         assert_eq!(data[6], 2);
         assert_eq!(&data[7..9], b"AB");
         assert_eq!(data.len(), 9);
     }
 
+    /// 测试 NULL 只占一位
     #[test]
     fn test_null_occupies_only_one_bit() {
-        // NULL 不写值区：三列 (NULL, 42, NULL) 的总长度 = 头部 2 + INT 4 = 6
         let row = RowBuilder::new()
             .put_null()
             .put_int(42)
@@ -484,10 +431,10 @@ mod tests {
         assert!(row.is_null(0));
         assert!(!row.is_null(1));
         assert!(row.is_null(2));
-        // bitmap = 0b101 = 0x05
         assert_eq!(row.data()[1], 0b101);
     }
 
+    /// 测试混合 NULL 往返
     #[test]
     fn test_null_roundtrip_mixed() {
         let row = RowBuilder::new()
@@ -498,23 +445,23 @@ mod tests {
 
         let mut cursor = row.cursor_with_cols(3).unwrap();
         assert_eq!(cursor.get_int_opt().unwrap(), Some(7));
-        assert_eq!(cursor.get_varchar_opt().unwrap(), None);   // 第 2 列是 NULL
+        assert_eq!(cursor.get_varchar_opt().unwrap(), None);
         assert_eq!(cursor.get_varchar_opt().unwrap(), Some("Bob"));
         assert!(cursor.is_eof());
     }
 
+    /// 测试对空列读 INT 报错
     #[test]
     fn test_get_int_on_null_column_errors() {
-        // 老式 get_int 遇到 NULL 必须报错，绝不能把后面的字节当成值读走
         let row = RowBuilder::new().put_null().put_int(42).build();
         let mut cursor = row.cursor();
         let err = cursor.get_int().unwrap_err();
         assert!(err.to_string().contains("is NULL"), "got: {}", err);
     }
 
+    /// 测试跨字节的 NULL
     #[test]
     fn test_null_across_byte_boundary() {
-        // 第 9 列（下标 8）落在位图第 2 个字节，验证跨字节定位
         let mut builder = RowBuilder::new();
         for i in 0..10 {
             builder = if i == 8 { builder.put_null() } else { builder.put_int(i) };
@@ -533,10 +480,9 @@ mod tests {
         }
     }
 
+    /// 测试老格式被拒
     #[test]
     fn test_cursor_with_cols_rejects_old_format() {
-        // 手工构造一行“老格式”字节（没有 bitmap 头）：INT(3) + VARCHAR("AB")。
-        // 首字节 0x03 本来是值的一部分，会被当成“位图有 3 字节”，而 2 列只需要 1 字节 → 报错
         let old = Row::from_bytes(vec![0x03, 0x00, 0x00, 0x00, 0x02, b'A', b'B']);
         let err = old.cursor_with_cols(2).unwrap_err();
         assert!(
@@ -545,12 +491,11 @@ mod tests {
             err
         );
 
-        // 诚实说一句：如果老行的首字节恰好等于 ceil(列数/8)（INT(1) 配 3 列就是这样），
-        // 光看行自身是发现不了的——真正兜底的是 FileHeader 的魔数 + 版本升级（见 file_header.rs）。
         let sneaky = Row::from_bytes(vec![0x01, 0x00, 0x00, 0x00, 0x02, b'A', b'B']);
         assert!(sneaky.cursor_with_cols(3).is_ok(), "位图长度恰好对得上时只能放行");
     }
 
+    /// 测试整行全空
     #[test]
     fn test_all_null_row() {
         let row = RowBuilder::new().put_null().put_null().build();

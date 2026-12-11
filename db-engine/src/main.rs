@@ -1,6 +1,7 @@
 use db_engine::database::{Database, DbRegistry};
 use db_engine::server::{run_repl, run_server};
 
+/// 按参数启动 REPL 或服务端
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
 
