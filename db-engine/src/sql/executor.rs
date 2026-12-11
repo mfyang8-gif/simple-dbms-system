@@ -20,6 +20,8 @@ pub struct Session {
     pub peer_is_local: bool,
     pub current_db: Option<String>,
     pub pending_drop_db: Option<String>,
+    /// 置位表示这条语句要求列出所有数据库，由服务器层用 DbRegistry 填写结果
+    pub pending_show_databases: bool,
 }
 
 /// AST 列定义转成列对象
@@ -171,7 +173,7 @@ fn collect_check_columns(e: &Expr, out: &mut Vec<String>) {
 impl Session {
     /// 建一个空会话
     pub fn new() -> Self {
-        Self { txn_id: None, user: None, peer_is_local: true, current_db: None, pending_drop_db: None }
+        Self { txn_id: None, user: None, peer_is_local: true, current_db: None, pending_drop_db: None, pending_show_databases: false }
     }
 }
 const USERS_TABLE: &str = "__minidb_users";
@@ -671,6 +673,7 @@ fn authorize(
         | Statement::CreateView { .. }
         | Statement::DropView { .. } => None,
         Statement::ShowTables => None,
+        Statement::ShowDatabases => None,
         Statement::DescribeTable { .. } => Some(Priv::Select),
         Statement::TruncateTable { .. } => Some(Priv::Delete),
         Statement::AlterTable { .. } => None,
@@ -688,6 +691,7 @@ fn authorize(
         | Statement::DropDatabase { .. } => None,
         | Statement::CreateDatabase { .. } | Statement::Use { .. } => None,
         Statement::ShowTables => None,
+        Statement::ShowDatabases => None,
         Statement::DescribeTable { name } => Some(name),
         Statement::TruncateTable { name } => Some(name),
         Statement::AlterTable { table, .. } => Some(table),
@@ -921,6 +925,11 @@ pub fn execute(
         Statement::Use { name } => execute_use(name, db, session),
         Statement::CreateView { name, query } => execute_create_view(name, *query, db, session),
         Statement::ShowTables => execute_show_tables(db),
+        Statement::ShowDatabases => {
+            // 库清单不在 Database 里，标记后由服务器层用 DbRegistry 填
+            session.pending_show_databases = true;
+            Ok(ResultSet::Rows { columns: vec!["database".into()], rows: Vec::new() })
+        }
         Statement::DescribeTable { name } => execute_describe(name, db),
         Statement::TruncateTable { name } => execute_truncate(name, db, session),
         Statement::AlterTable { table, action } => execute_alter_table(table, action, db),
@@ -4041,6 +4050,30 @@ mod tests {
 
         exec_sql(&mut db, &mut session, "DROP DATABASE ddx").unwrap();
         assert_eq!(session.pending_drop_db.as_deref(), Some("ddx"));
+
+        let _ = db.shutdown();
+    }
+
+    #[test]
+    fn test_show_databases_sets_pending() {
+        let _guard = db_lock();
+        let mut db = open_test_db();
+        let mut session = Session::new();
+
+        // 普通语句不应置位
+        let _ = exec_sql(&mut db, &mut session, "SHOW TABLES").unwrap();
+        assert!(!session.pending_show_databases);
+
+        // SHOW DATABASES 只给空的表头，清单留给服务器层用 DbRegistry 填
+        let rs = exec_sql(&mut db, &mut session, "SHOW DATABASES").unwrap();
+        assert!(session.pending_show_databases);
+        match rs {
+            ResultSet::Rows { columns, rows } => {
+                assert_eq!(columns, vec!["database".to_string()]);
+                assert!(rows.is_empty());
+            }
+            other => panic!("expected Rows, got {:?}", other),
+        }
 
         let _ = db.shutdown();
     }

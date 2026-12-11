@@ -65,16 +65,31 @@ fn handle_client(stream: TcpStream, reg: Arc<Mutex<DbRegistry>>) -> std::io::Res
             let mut guard = reg.lock().unwrap();
 
             let outcome = match guard.resolve(session.current_db.as_deref()) {
-                Ok((db, accounts)) => run_sql(sql, db, accounts, &mut session)
-                    .map(|rs| format_result(&rs)),
+                Ok((db, accounts)) => run_sql(sql, db, accounts, &mut session),
                 Err(e) => Err(e),
             };
 
             let outcome = match outcome {
-                Ok(text) => match session.pending_drop_db.take() {
-                    Some(name) => guard.drop_db(&name).map(|_| text),
-                    None => Ok(text),
-                },
+                Ok(rs) => {
+                    // SHOW DATABASES 的清单在 DbRegistry 里，这里补上
+                    let rs = if session.pending_show_databases {
+                        session.pending_show_databases = false;
+                        ResultSet::Rows {
+                            columns: vec!["database".into()],
+                            rows: guard
+                                .list_databases()
+                                .into_iter()
+                                .map(|n| vec![Some(n)])
+                                .collect(),
+                        }
+                    } else {
+                        rs
+                    };
+                    match session.pending_drop_db.take() {
+                        Some(name) => guard.drop_db(&name).map(|_| format_result(&rs)),
+                        None => Ok(format_result(&rs)),
+                    }
+                }
                 Err(e) => Err(e),
             };
 
@@ -248,10 +263,26 @@ pub fn run_repl(reg: &mut DbRegistry) {
         };
 
         let outcome = match outcome {
-            Ok(rs) => match session.pending_drop_db.take() {
-                Some(name) => reg.drop_db(&name).map(|_| rs),
-                None => Ok(rs),
-            },
+            Ok(rs) => {
+                // SHOW DATABASES 的清单在 DbRegistry 里，这里补上
+                let rs = if session.pending_show_databases {
+                    session.pending_show_databases = false;
+                    ResultSet::Rows {
+                        columns: vec!["database".into()],
+                        rows: reg
+                            .list_databases()
+                            .into_iter()
+                            .map(|n| vec![Some(n)])
+                            .collect(),
+                    }
+                } else {
+                    rs
+                };
+                match session.pending_drop_db.take() {
+                    Some(name) => reg.drop_db(&name).map(|_| rs),
+                    None => Ok(rs),
+                }
+            }
             Err(e) => Err(e),
         };
 

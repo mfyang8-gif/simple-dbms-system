@@ -336,8 +336,17 @@ impl Parser {
     /// 解析 SHOW 展示指令
     fn parse_show(&mut self) -> Result<Statement, String> {
         self.expect(&Token::Show)?;
-        self.expect(&Token::Tables)?;
-        Ok(Statement::ShowTables)
+        match self.peek() {
+            Token::Tables => {
+                self.advance();
+                Ok(Statement::ShowTables)
+            }
+            Token::Databases => {
+                self.advance();
+                Ok(Statement::ShowDatabases)
+            }
+            other => Err(format!("expected TABLES or DATABASES, got {:?}", other)),
+        }
     }
 
     /// 解析 DESCRIBE 表结构语句
@@ -1355,5 +1364,18 @@ mod tests {
         );
 
         assert!(parse_sql("CREATE USER bob PASSWORD 123").is_err());
+    }
+
+    #[test]
+    fn test_show_databases() {
+        assert_eq!(parse_sql("SHOW DATABASES").unwrap(), Statement::ShowDatabases);
+        assert_eq!(parse_sql("show databases").unwrap(), Statement::ShowDatabases);
+        assert_eq!(parse_sql("SHOW TABLES").unwrap(), Statement::ShowTables);
+
+        // 只认 TABLES / DATABASES，其它词要报错而不是静默放过
+        let err = parse_sql("SHOW DATABASE").unwrap_err();
+        assert!(err.contains("expected TABLES or DATABASES"), "got: {}", err);
+        let err = parse_sql("SHOW COLUMNS FROM t").unwrap_err();
+        assert!(err.contains("expected TABLES or DATABASES"), "got: {}", err);
     }
 }

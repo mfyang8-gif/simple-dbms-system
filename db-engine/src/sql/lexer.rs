@@ -139,6 +139,7 @@ impl Lexer {
                     "VIEW" => Ok(Token::View),
                     "SHOW" => Ok(Token::Show),
                     "TABLES" => Ok(Token::Tables),
+                    "DATABASES" => Ok(Token::Databases),
                     "DESCRIBE" => Ok(Token::Describe),
                     "TRUNCATE" => Ok(Token::Truncate),
                     "ALTER" => Ok(Token::Alter),
@@ -282,6 +283,14 @@ mod tests {
         assert_eq!(
             tokens("show tables"),
             vec![Token::Show, Token::Tables, Token::Eof]
+        );
+        assert_eq!(
+            tokens("SHOW DATABASES"),
+            vec![Token::Show, Token::Databases, Token::Eof]
+        );
+        assert_eq!(
+            tokens("show databases"),
+            vec![Token::Show, Token::Databases, Token::Eof]
         );
     }
 

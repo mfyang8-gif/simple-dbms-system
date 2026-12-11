@@ -245,6 +245,26 @@ impl DbRegistry {
         }
         let _ = self.default_db.shutdown();
     }
+
+    /// 列出数据目录下的所有库（以目录里的 *.db 文件为准，无系统表）
+    pub fn list_databases(&self) -> Vec<String> {
+        let mut names: Vec<String> = vec![self.default_name.clone()];
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("db") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if stem != self.default_name && !names.iter().any(|n| n == stem) {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        names
+    }
     /// 关闭并删除指定库
     pub fn drop_db(&mut self, name: &str) -> Result<(), String> {
         if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -322,5 +342,47 @@ mod drop_db_tests {
         reg.shutdown();
         let _ = std::fs::remove_file(md);
         let _ = std::fs::remove_file(ml);
+    }
+
+    #[test]
+    fn test_registry_list_databases() {
+        let main = "./data/test_lsdb_main";
+        let other = "./data/test_lsdb_other";
+        let paths = |b: &str| (format!("{}.db", b), format!("{}.log", b));
+        for b in [main, other] {
+            let (d, l) = paths(b);
+            let _ = std::fs::remove_file(d);
+            let _ = std::fs::remove_file(l);
+        }
+
+        let (md, ml) = paths(main);
+        let db = Database::open_at(&md, &ml).unwrap();
+        let mut reg = DbRegistry::new(db);
+
+        // 造第二个库文件（只建文件，不打开）
+        let (od, ol) = paths(other);
+        let mut t = Database::open_at(&od, &ol).unwrap();
+        t.shutdown().unwrap();
+
+        let names = reg.list_databases();
+        assert!(names.contains(&"test_lsdb_main".to_string()), "缺默认库: {:?}", names);
+        assert!(names.contains(&"test_lsdb_other".to_string()), "缺第二个库: {:?}", names);
+        // 只认 *.db，不把 .log 当库；且不重复
+        assert!(names.iter().all(|n| !n.ends_with(".log")), "混入日志文件: {:?}", names);
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "输出应稳定排序: {:?}", names);
+
+        // 删库后清单要跟着少
+        reg.drop_db("test_lsdb_other").unwrap();
+        let names = reg.list_databases();
+        assert!(!names.contains(&"test_lsdb_other".to_string()), "删了还在: {:?}", names);
+
+        reg.shutdown();
+        for b in [main, other] {
+            let (d, l) = paths(b);
+            let _ = std::fs::remove_file(d);
+            let _ = std::fs::remove_file(l);
+        }
     }
 }

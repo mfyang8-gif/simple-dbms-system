@@ -53,6 +53,7 @@ pub enum Statement {
     Use { name: String },
     CreateView { name: String, query: Box<Statement> },
     ShowTables,
+    ShowDatabases,
     DescribeTable { name: String },
     TruncateTable { name: String },
     AlterTable { table: String, action: AlterAction },

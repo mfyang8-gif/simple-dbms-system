@@ -16,7 +16,7 @@ pub enum Token {
     User, Password, Login, Grant, Revoke, To, All,
     Database, Use,
     View,
-    Show, Tables,
+    Show, Tables, Databases,
     Describe,
     Truncate,
     Alter, Rename, Column,
